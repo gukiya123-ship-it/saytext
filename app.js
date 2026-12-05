@@ -70,6 +70,23 @@
   };
   const DEFAULT_READ_MODEL = 'gemini-3.8-flash-tts';
   const DEFAULT_READ_VOICE = { 'gemini-3.8-flash-tts': 'Kore', 'tts-1-hd': 'nova', 'tts-1': 'nova' };
+
+  /* ── 무료 온디바이스 AI (Supertonic 3) ── */
+  const ST_REPO = 'https://huggingface.co/supertone-oss-archive/supertonic-3/resolve/main';
+  const ST_CACHE = 'saytext-supertonic3-v1';
+  const ST_ORT_VER = '1.31.1';
+  const ST_FILES = [
+    { key: 'duration_predictor', file: 'duration_predictor.onnx', bytes: 3700147 },
+    { key: 'text_encoder', file: 'text_encoder.onnx', bytes: 36416150 },
+    { key: 'vocoder', file: 'vocoder.onnx', bytes: 101424195 },
+    { key: 'vector_estimator', file: 'vector_estimator.onnx', bytes: 256534781 }
+  ];
+  const ST_TOTAL = ST_FILES.reduce((a, f) => a + f.bytes, 0);
+  const ST_STYLE_IDS = ['F1', 'F2', 'F3', 'F4', 'F5', 'M1', 'M2', 'M3', 'M4', 'M5'];
+  const ST_STYLE_NAME = {
+    F1: 'F1 · 여성 1', F2: 'F2 · 여성 2', F3: 'F3 · 여성 3', F4: 'F4 · 여성 4', F5: 'F5 · 여성 5',
+    M1: 'M1 · 남성 1', M2: 'M2 · 남성 2', M3: 'M3 · 남성 3', M4: 'M4 · 남성 4', M5: 'M5 · 남성 5'
+  };
   const DEFAULTS = {
     theme: 'auto',
     rate: 1,
@@ -79,9 +96,12 @@
     autoScroll: true,
     wordHL: false,
     fontSize: 18,
-    engine: 'ai',
+    engine: 'dev',
     readModel: DEFAULT_READ_MODEL,
     readVoice: DEFAULT_READ_VOICE[DEFAULT_READ_MODEL],
+    ondVoice: 'M1',
+    ondSteps: 8,
+    ondGpu: false,
     tts: DEFAULT_TTS,
     phrases: [
       '안녕하세요, 잘 부탁드립니다.',
@@ -105,7 +125,13 @@
     const s = Object.assign({}, DEFAULTS, raw || {});
     s.tts = Object.assign({}, DEFAULT_TTS, (raw && raw.tts) || {});
     s.tts.relays = normalizeRelays(s.tts.relays);
-    if (s.engine !== 'device' && s.engine !== 'ai') s.engine = 'ai';
+    /* 예전 저장값(ai/device)을 새 엔진 이름으로 옮긴다 */
+    if (s.engine === 'ai') s.engine = 'srv';
+    if (s.engine === 'device') s.engine = 'dev';
+    if (['srv', 'dev', 'ond'].indexOf(s.engine) < 0) s.engine = 'dev';
+    if (ST_STYLE_IDS.indexOf(s.ondVoice) < 0) s.ondVoice = 'M1';
+    if (Number(s.ondSteps) !== 4) s.ondSteps = 8;
+    s.ondGpu = !!s.ondGpu;
     if (!AI_VOICES[s.readModel]) s.readModel = DEFAULT_READ_MODEL;
     const allowed = (AI_VOICES[s.readModel] || []).map((v) => v[0]);
     if (allowed.indexOf(s.readVoice) < 0) s.readVoice = defaultReadVoiceFor(s.readModel);
@@ -244,26 +270,48 @@
   }
   function readModel() { return S.readModel || DEFAULT_READ_MODEL; }
   function readVoice() { return S.readVoice || defaultReadVoiceFor(readModel()); }
+  /* 목소리 품질 점수: Edge의 Online (Natural)·Neural·Google 음성을 가장 먼저 고른다 */
+  function voiceScore(v, lang) {
+    const n = (v.name || '').toLowerCase();
+    const exact = (LANGS[lang] ? LANGS[lang].tag : '').toLowerCase();
+    let s = 0;
+    if ((v.lang || '').toLowerCase() === exact) s += 10;
+    if (n.indexOf('natural') >= 0) s += 12;
+    else if (n.indexOf('online') >= 0) s += 8;
+    else if (n.indexOf('neural') >= 0) s += 7;
+    else if (n.indexOf('premium') >= 0 || n.indexOf('enhanced') >= 0) s += 6;
+    if (n.indexOf('google') >= 0) s += 6;
+    if (n.indexOf('sunhi') >= 0 || n.indexOf('injoon') >= 0 || n.indexOf('hyunsu') >= 0) s += 4;
+    if (n.indexOf('samsung') >= 0) s += 2;
+    if (n.indexOf('espeak') >= 0 || n.indexOf('compact') >= 0 || n.indexOf('albert') >= 0) s -= 8;
+    if (v.localService) s += 1;
+    return s;
+  }
+  function voiceTier(v) {
+    const n = (v.name || '').toLowerCase();
+    if (n.indexOf('natural') >= 0) return '자연 음성';
+    if (n.indexOf('online') >= 0 || n.indexOf('neural') >= 0) return '신경망';
+    if (n.indexOf('google') >= 0) return 'Google';
+    return '기본';
+  }
+  function voicesFor(lang) {
+    const pre = (LANGS[lang] ? LANGS[lang].tag : lang).slice(0, 2).toLowerCase();
+    return allVoices.filter((v) => (v.lang || '').toLowerCase().indexOf(pre) === 0)
+      .sort((a, b) => voiceScore(b, lang) - voiceScore(a, lang));
+  }
+  function edgeBrowser() { return /Edg\//.test(navigator.userAgent || ''); }
+  function hasNaturalVoice(pref) {
+    return allVoices.some((v) => (v.lang || '').toLowerCase().indexOf(pref) === 0 && /natural|online|neural/i.test(v.name || ''));
+  }
   function pickVoice(lang) {
     const want = S.voices[lang];
     if (want) {
       const found = allVoices.find((v) => v.voiceURI === want);
       if (found) return found;
     }
-    const pre = (LANGS[lang] ? LANGS[lang].tag : lang).slice(0, 2).toLowerCase();
-    const cands = allVoices.filter((v) => (v.lang || '').toLowerCase().indexOf(pre) === 0);
+    const cands = voicesFor(lang);
     if (!cands.length) return null;
-    const score = (v) => {
-      let s = 0;
-      const n = (v.name || '').toLowerCase();
-      if ((v.lang || '').toLowerCase() === (LANGS[lang] ? LANGS[lang].tag : '').toLowerCase()) s += 6;
-      if (n.indexOf('google') >= 0) s += 4;
-      if (n.indexOf('natural') >= 0 || n.indexOf('neural') >= 0 || n.indexOf('premium') >= 0) s += 3;
-      if (v.localService) s += 1;
-      if (n.indexOf('samsung') >= 0) s += 1;
-      return s;
-    };
-    return cands.slice().sort((a, b) => score(b) - score(a))[0];
+    return cands[0];
   }
   function renderVoiceRows() {
     const wrap = $('voiceRows');
@@ -272,10 +320,10 @@
     Object.keys(LANGS).forEach((code) => {
       const row = document.createElement('div');
       row.className = 'voice-row';
-      const avail = allVoices.filter((v) => (v.lang || '').toLowerCase().indexOf(code) === 0);
-      let opts = '<option value="">자동 선택</option>';
+      const avail = voicesFor(code);
+      let opts = '<option value="">자동 선택 (가장 좋은 목소리)</option>';
       avail.forEach((v) => {
-        opts += '<option value="' + esc(v.voiceURI) + '"' + (S.voices[code] === v.voiceURI ? ' selected' : '') + '>' + esc(v.name + ' (' + v.lang + ')') + '</option>';
+        opts += '<option value="' + esc(v.voiceURI) + '"' + (S.voices[code] === v.voiceURI ? ' selected' : '') + '>' + esc(v.name + ' · ' + voiceTier(v)) + '</option>';
       });
       row.innerHTML = '<span class="vr-lang">' + esc(LANGS[code].name) + '</span><select class="select" data-lang="' + code + '">' + opts + '</select>';
       wrap.appendChild(row);
@@ -285,10 +333,24 @@
         const code = sel.dataset.lang;
         if (sel.value) S.voices[code] = sel.value; else delete S.voices[code];
         saveSettings();
+        renderLandVoice();
       });
     });
     if (!allVoices.length) {
       wrap.insertAdjacentHTML('beforeend', '<p class="hint">이 브라우저에서 목소리를 찾지 못했어요. 기기 설정에서 TTS 음성을 설치해 보세요.</p>');
+    }
+    const hint = $('devHint');
+    if (hint) {
+      const nat = hasNaturalVoice('ko');
+      if (!allVoices.length) {
+        hint.textContent = '기기 목소리를 아직 못 찾았어요. 크롬은 잠시 뒤 다시 찾고, 안드로이드는 설정 > 일반 > 언어 및 입력 > 텍스트 음성 변환에서 음성을 받아 두면 더 좋아요.';
+      } else if (nat) {
+        hint.textContent = '이 브라우저에는 자연스러운 신경망 목소리가 있어요. 위에서 골라 쓰면 크레딧 0원으로 읽어요.';
+      } else if (edgeBrowser()) {
+        hint.textContent = 'Edge에서는 크레딧 0원으로 SunHi·InJoon 같은 자연 음성을 쓸 수 있어요. 목록에 Online/Neural이 없으면 Edge 최신 버전인지 확인해 주세요.';
+      } else {
+        hint.textContent = '무료로 읽으려면 Windows Edge에서 열거나 기기 TTS 음성을 설치해 보세요. (안드로이드: 설정 > 텍스트 음성 변환)';
+      }
     }
   }
 
@@ -374,13 +436,14 @@
   function openDoc(doc, opts) {
     opts = opts || {};
     try { window.speechSynthesis.cancel(); } catch (e) {}
-    stopAiAudio();
+    stopEveryAudio();
     speakId++;
     stopWordPacing();
     R.playing = false;
     R.paused = false;
     AI.down = false;
     AI.error = '';
+    OND.down = false;
     AI.status = '';
     switchView('read');
     const cleanParas = (doc.paras || []).map((p) => (typeof p === 'string' ? { text: p } : { text: p.text, isHeading: !!p.isHeading }));
@@ -624,7 +687,7 @@
     return ent;
   }
   function prefetchAi(from, count) {
-    if (S.engine !== 'ai' || AI.down) return;
+    if (engineKind() !== 'srv' || AI.down) return;
     for (let k = 1; k <= (count || AI_PREFETCH); k++) {
       const j = from + k;
       if (j >= R.segs.length) break;
@@ -634,13 +697,12 @@
   }
   function setAiStatus(text) {
     AI.status = text || '';
-    const pEng = $('pEngine');
-    if (pEng) pEng.textContent = S.engine !== 'ai' ? '기기' : (AI.down ? '기기 전환' : (AI.status || '사람'));
+    if (engineKind() === 'srv') updatePlayUI();
   }
   function startAiAudio(ent, i, my) {
     const el = ent && ent.el;
     if (!el) { aiFallback(i); return; }
-    stopAiAudio();
+    stopEveryAudio();
     AI.audio = el;
     AI.status = '';
     try { el.currentTime = 0; } catch (e) {}
@@ -715,7 +777,7 @@
     highlight(i, -1);
     R.playing = true;
     R.paused = false;
-    stopAiAudio();
+    stopEveryAudio();
     setAiStatus('준비…');
     updatePlayUI();
     const ent = aiEntry(i);
@@ -726,16 +788,520 @@
     if (!ent.url || !ent.el) { aiFallback(i); return; }
     startAiAudio(ent, i, my);
   }
+  function engineKind() { return (S.engine === 'srv' || S.engine === 'ond') ? S.engine : 'dev'; }
+  function engineLabel() {
+    const k = engineKind();
+    return k === 'srv' ? '서버 AI' : (k === 'ond' ? '무료 AI' : '기기·Edge');
+  }
   function speakAt(i) {
-    if (S.engine === 'ai' && !AI.down) return speakAiAt(i);
+    const k = engineKind();
+    if (k === 'srv' && !AI.down) return speakAiAt(i);
+    if (k === 'ond') return speakOndAt(i);
     return speakDeviceAt(i);
   }
+
+  /* ───────────── 무료 AI (온디바이스 · Supertonic 3) ───────────── */
+  const ST_WORKER_SRC = `
+'use strict';
+var BASE = '${ST_REPO}';
+var CACHE = '${ST_CACHE}';
+var ORT_VER = '${ST_ORT_VER}';
+var FILES = ${JSON.stringify(ST_FILES)};
+var TOTAL = ${ST_TOTAL};
+var LANGS = ['en','ko','ja','ar','bg','cs','da','de','el','es','et','fi','fr','hi','hr','hu','id','it','lt','lv','nl','pl','pt','ro','ru','sk','sl','sv','tr','uk','vi','na'];
+var ort = null, cfg = null, indexer = null, sessions = {}, styles = {}, backend = '', chain = Promise.resolve();
+
+function post(m, t) { self.postMessage(m, t || []); }
+function mask(n) { var a = new Float32Array(n); a.fill(1); return a; }
+
+async function getBytes(url, base, span) {
+  var cache = null;
+  try { cache = await caches.open(CACHE); } catch (e) { cache = null; }
+  if (cache) {
+    var hit = null;
+    try { hit = await cache.match(url); } catch (e) { hit = null; }
+    if (hit) {
+      post({ type: 'progress', phase: 'download', pct: Math.round(base + span) });
+      return new Uint8Array(await hit.arrayBuffer());
+    }
+  }
+  var res = await fetch(url);
+  if (!res.ok) throw new Error('모델 내려받기 실패 (HTTP ' + res.status + ')');
+  var total = Number(res.headers.get('content-length') || 0);
+  var reader = res.body.getReader();
+  var chunks = [], got = 0;
+  while (true) {
+    var r = await reader.read();
+    if (r.done) break;
+    chunks.push(r.value);
+    got += r.value.length;
+    if (total) post({ type: 'progress', phase: 'download', pct: Math.round(base + (got / total) * span) });
+  }
+  var blob = new Blob(chunks, { type: 'application/octet-stream' });
+  chunks = null;
+  if (cache) { try { await cache.put(url, new Response(blob)); } catch (e) {} }
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function ensure(gpu) {
+  if (sessions.vector_estimator) return;
+  if (!ort) {
+    importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/ort.webgpu.min.js');
+    ort = self.ort;
+    ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/';
+    ort.env.wasm.numThreads = 1;
+  }
+  cfg = await (await fetch(BASE + '/onnx/tts.json')).json();
+  indexer = await (await fetch(BASE + '/onnx/unicode_indexer.json')).json();
+  var eps = (gpu && self.navigator && self.navigator.gpu) ? ['webgpu', 'wasm'] : ['wasm'];
+  var lastErr = null;
+  for (var e = 0; e < eps.length; e++) {
+    try {
+      var made = {}, acc = 0;
+      for (var i = 0; i < FILES.length; i++) {
+        var f = FILES[i];
+        var bytes = await getBytes(BASE + '/onnx/' + f.file, (acc / TOTAL) * 90, (f.bytes / TOTAL) * 90);
+        made[f.key] = await ort.InferenceSession.create(bytes, { executionProviders: [eps[e]] });
+        bytes = null;
+        acc += f.bytes;
+        post({ type: 'progress', phase: 'init', pct: Math.round(90 + ((i + 1) / FILES.length) * 10) });
+      }
+      sessions = made;
+      backend = eps[e];
+      post({ type: 'progress', phase: 'init', pct: 100 });
+      return;
+    } catch (err) {
+      lastErr = err;
+      sessions = {};
+    }
+  }
+  throw lastErr || new Error('모델을 열지 못했어요');
+}
+
+async function loadStyle(voice) {
+  if (styles[voice]) return styles[voice];
+  var res = await fetch(BASE + '/voice_styles/' + voice + '.json');
+  if (!res.ok) throw new Error('목소리 파일을 받지 못했어요');
+  var st = await res.json();
+  styles[voice] = {
+    ttl: new ort.Tensor('float32', new Float32Array(st.style_ttl.data.flat(Infinity)), st.style_ttl.dims),
+    dp: new ort.Tensor('float32', new Float32Array(st.style_dp.data.flat(Infinity)), st.style_dp.dims)
+  };
+  return styles[voice];
+}
+
+function preprocess(text, lang) {
+  text = String(text).normalize('NFKD');
+  text = text.replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F1E6}-\u{1F1FF}]+/gu, '');
+  var rep = { '–':'-', '‑':'-', '—':'-', '_':' ', '\u201C':'"', '\u201D':'"', '\u2018':"'", '\u2019':"'", '´':"'", '`':"'", '[':' ', ']':' ', '|':' ', '/':' ', '#':' ', '→':' ', '←':' ' };
+  Object.keys(rep).forEach(function (k) { text = text.split(k).join(rep[k]); });
+  text = text.replace(/[♥☆♡©\\]/g, '');
+  text = text.replace(/@/g, ' at ');
+  text = text.replace(/ ,/g, ',').replace(/ \./g, '.').replace(/ !/g, '!').replace(/ \?/g, '?').replace(/ ;/g, ';').replace(/ :/g, ':').replace(/ '/g, "'");
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!/[.!?;:,'")\]}…。」』】〉》›»]$/.test(text)) text += '.';
+  if (LANGS.indexOf(lang) < 0) lang = 'na';
+  return '<' + lang + '>' + text + '</' + lang + '>';
+}
+
+function chunkText(text, maxLen) {
+  var out = [];
+  String(text).split(/\n+/).forEach(function (p) {
+    p = p.trim();
+    if (!p) return;
+    if (p.length <= maxLen) { out.push(p); return; }
+    var sents = p.split(/(?<=[.!?。！？…])\s+/);
+    var cur = '';
+    sents.forEach(function (s) {
+      if ((cur + ' ' + s).trim().length > maxLen && cur) { out.push(cur.trim()); cur = s; }
+      else cur = (cur ? cur + ' ' : '') + s;
+    });
+    if (cur.trim()) out.push(cur.trim());
+  });
+  return out.length ? out : [String(text).slice(0, maxLen)];
+}
+
+async function synthOne(text, lang, style, steps, idx, count) {
+  var prep = preprocess(text, lang);
+  var cps = Array.from(prep), len = cps.length;
+  var ids = new BigInt64Array(len);
+  for (var j = 0; j < len; j++) {
+    var cp = cps[j].codePointAt(0);
+    ids[j] = BigInt(cp < indexer.length ? indexer[cp] : -1);
+  }
+  var textIds = new ort.Tensor('int64', ids, [1, len]);
+  var textMask = new ort.Tensor('float32', mask(len), [1, 1, len]);
+  var dpOut = await sessions.duration_predictor.run({ text_ids: textIds, style_dp: style.dp, text_mask: textMask });
+  var dur = Number(dpOut.duration.data[0]);
+  var teOut = await sessions.text_encoder.run({ text_ids: textIds, style_ttl: style.ttl, text_mask: textMask });
+  var textEmb = teOut.text_emb;
+  var sr = cfg.ae.sample_rate;
+  var chunkSize = cfg.ae.base_chunk_size * cfg.ttl.chunk_compress_factor;
+  var latentDim = cfg.ttl.latent_dim * cfg.ttl.chunk_compress_factor;
+  var wavLen = Math.floor(dur * sr);
+  var latentLen = Math.max(1, Math.floor((wavLen + chunkSize - 1) / chunkSize));
+  var xt = new Float32Array(latentDim * latentLen);
+  for (var i = 0; i < xt.length; i++) {
+    var u1 = Math.max(0.0001, Math.random()), u2 = Math.random();
+    xt[i] = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  }
+  var latentMask = new ort.Tensor('float32', mask(latentLen), [1, 1, latentLen]);
+  var totalStepT = new ort.Tensor('float32', new Float32Array([steps]), [1]);
+  for (var step = 0; step < steps; step++) {
+    post({ type: 'step', idx: idx, count: count, step: step + 1, total: steps });
+    var out = await sessions.vector_estimator.run({
+      noisy_latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]),
+      text_emb: textEmb,
+      style_ttl: style.ttl,
+      latent_mask: latentMask,
+      text_mask: textMask,
+      current_step: new ort.Tensor('float32', new Float32Array([step]), [1]),
+      total_step: totalStepT
+    });
+    xt = new Float32Array(out.denoised_latent.data);
+  }
+  var voc = await sessions.vocoder.run({ latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]) });
+  return new Float32Array(voc.wav_tts.data);
+}
+
+async function speak(id, text, lang, voice, steps) {
+  try {
+    if (!sessions.vector_estimator) await ensure(false);
+    var style = await loadStyle(voice);
+    var maxLen = (lang === 'ko' || lang === 'ja') ? 120 : 300;
+    var pieces = chunkText(text, maxLen);
+    var sr = cfg.ae.sample_rate;
+    var gap = Math.floor(0.25 * sr);
+    var total = 0;
+    var parts = [];
+    for (var p = 0; p < pieces.length; p++) {
+      var wav = await synthOne(pieces[p], lang, style, steps, p, pieces.length);
+      parts.push(wav);
+      total += wav.length + (p < pieces.length - 1 ? gap : 0);
+    }
+    var pcm = new Float32Array(total);
+    var off = 0;
+    for (var i = 0; i < parts.length; i++) {
+      pcm.set(parts[i], off);
+      off += parts[i].length + (i < parts.length - 1 ? gap : 0);
+    }
+    post({ type: 'audio', id: id, sr: sr, pcm: pcm.buffer }, [pcm.buffer]);
+  } catch (e) {
+    post({ type: 'error', id: id, message: (e && e.message) || String(e) });
+  }
+}
+
+self.onmessage = function (ev) {
+  var m = ev.data || {};
+  if (m.type === 'load') {
+    chain = chain.then(function () {
+      return ensure(!!m.gpu).then(function () { post({ type: 'ready', id: m.id, backend: backend }); }, function (e) { post({ type: 'error', id: m.id, message: (e && e.message) || String(e) }); });
+    });
+  } else if (m.type === 'speak') {
+    chain = chain.then(function () { return speak(m.id, m.text, m.lang, m.voice, m.steps); });
+  }
+};
+`;
+
+  const OND = {
+    worker: null, ready: false, state: 'idle', pct: 0, phase: '', backend: '', error: '',
+    loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 6,
+    status: '', down: false, step: null, phraseAudio: null
+  };
+
+  function ondWorkerInit() {
+    if (OND.worker) return OND.worker;
+    let url = '';
+    try { url = URL.createObjectURL(new Blob([ST_WORKER_SRC], { type: 'text/javascript' })); } catch (e) {}
+    const w = new Worker(url);
+    w.onmessage = (ev) => {
+      const m = ev.data || {};
+      if (m.type === 'progress') {
+        OND.pct = m.pct || 0;
+        OND.phase = m.phase === 'init' ? '모델 준비' : '모델 받는 중';
+        if (OND.state === 'loading') renderOndStatus();
+        setOndStatus(OND.phase + ' ' + OND.pct + '%');
+        updatePlayUI();
+        return;
+      }
+      if (m.type === 'step') { OND.step = m; setOndStatus('AI ' + m.step + '/' + m.total); updatePlayUI(); return; }
+      const waiter = OND.waiters.get(m.id);
+      if (!waiter) return;
+      OND.waiters.delete(m.id);
+      if (m.type === 'error') waiter.reject(new Error(m.message || '온디바이스 음성 오류'));
+      else if (m.type === 'ready') { OND.backend = m.backend || ''; waiter.resolve(m); }
+      else waiter.resolve(m);
+    };
+    w.onerror = (e) => {
+      OND.error = (e && e.message) || '엔진 오류';
+      OND.state = 'error';
+      OND.waiters.forEach((wt) => wt.reject(new Error(OND.error)));
+      OND.waiters.clear();
+      renderOndStatus();
+    };
+    OND.worker = w;
+    return w;
+  }
+  function ondCall(type, payload) {
+    const w = ondWorkerInit();
+    const id = 'r' + (++OND.seq);
+    return new Promise((resolve, reject) => {
+      OND.waiters.set(id, { resolve, reject });
+      try { w.postMessage(Object.assign({ type: type, id: id }, payload || {})); }
+      catch (e) { OND.waiters.delete(id); reject(e); }
+    });
+  }
+  async function ondModelsCached() {
+    try {
+      if (typeof caches === 'undefined') return false;
+      const c = await caches.open(ST_CACHE);
+      for (const f of ST_FILES) {
+        const hit = await c.match(ST_REPO + '/onnx/' + f.file);
+        if (!hit) return false;
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+  async function ondClearModels() {
+    try { await caches.delete(ST_CACHE); } catch (e) {}
+    OND.ready = false;
+    OND.state = 'idle';
+    OND.pct = 0;
+    OND.backend = '';
+    OND.cache.forEach((ent) => { if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
+    OND.cache.clear();
+    renderOndStatus();
+  }
+  function ondAskDownload() {
+    return new Promise((resolve) => {
+      openSheet('<h3>무료 AI 목소리 준비</h3>' +
+        '<p class="hint">Supertonic 3 모델을 이 기기에 한 번만 받아 두면, 인터넷이나 크레딧 없이 한국어·영어·일본어 목소리를 만들어요.</p>' +
+        '<div class="note">받을 양 <b>약 398MB</b> · Wi-Fi에서 받는 걸 권해요. 받아 둔 모델은 설정에서 지울 수 있어요.</div>' +
+        '<div class="row gap" style="margin-top:14px"><button class="btn primary grow" id="ondGo">받기</button><button class="btn ghost grow" id="ondNo">기기 목소리로 읽기</button></div>');
+      $('ondGo').addEventListener('click', () => { closeSheet(); resolve(true); });
+      $('ondNo').addEventListener('click', () => {
+        closeSheet();
+        if (S.engine === 'ond') setEngine('dev', true);
+        resolve(false);
+      });
+    });
+  }
+  async function ondPrepare(ask) {
+    if (OND.ready) return true;
+    if (OND.loading) return OND.loading;
+    if (!(await ondModelsCached())) {
+      if (ask === false) return false;
+      const ok = await ondAskDownload();
+      if (!ok) return false;
+    }
+    OND.state = 'loading';
+    OND.pct = 0;
+    OND.phase = '모델 받는 중';
+    OND.error = '';
+    renderOndStatus();
+    OND.loading = ondCall('load', { gpu: !!S.ondGpu }).then(() => {
+      OND.ready = true;
+      OND.state = 'ready';
+      OND.pct = 100;
+      OND.loading = null;
+      renderOndStatus();
+      updatePlayUI();
+      return true;
+    }).catch((e) => {
+      OND.state = 'error';
+      OND.error = (e && e.message) || '모델을 열지 못했어요';
+      OND.loading = null;
+      renderOndStatus();
+      updatePlayUI();
+      throw e;
+    });
+    return OND.loading;
+  }
+  function renderOndStatus() {
+    const prog = $('ondProgress'), bar = $('ondBar'), txt = $('ondProgressText'), hint = $('ondHint'), btn = $('btnOndLoad');
+    const loading = OND.state === 'loading';
+    if (prog) prog.hidden = !loading;
+    if (bar) bar.style.width = (OND.pct || 0) + '%';
+    if (txt && loading) txt.textContent = OND.phase + ' ' + OND.pct + '%';
+    if (hint) {
+      if (loading) hint.textContent = '처음 한 번만 받아요 (약 398MB). 받아 둔 모델은 이 기기에 남아 다음에는 바로 읽어요.';
+      else if (OND.state === 'ready') hint.textContent = '이 기기에서만 계산해요. 인터넷·크레딧 없이 44.1kHz 음성으로 읽어요.' + (OND.backend ? ' · ' + (OND.backend === 'webgpu' ? 'GPU' : 'CPU') : '');
+      else if (OND.state === 'error') hint.textContent = '모델을 열지 못했어요: ' + OND.error;
+      else hint.textContent = '한 번만 모델(약 398MB)을 받으면 무료로 AI 목소리를 만들어요. 받지 않아도 기기 목소리로 읽을 수 있어요.';
+    }
+    if (btn) btn.textContent = OND.state === 'ready' ? '모델 다시 준비' : '모델 받기 (약 398MB)';
+  }
+  function pcmWav(pcm, sr) {
+    const len = pcm.length;
+    let peak = 0;
+    for (let i = 0; i < len; i += 3) { const a = Math.abs(pcm[i]); if (a > peak) peak = a; }
+    const gain = peak > 0 ? Math.min(2.6, 0.92 / peak) : 1;
+    const buf = new ArrayBuffer(44 + len * 2);
+    const view = new DataView(buf);
+    const ws = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+    ws(0, 'RIFF'); view.setUint32(4, 36 + len * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, sr, true); view.setUint32(28, sr * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    ws(36, 'data'); view.setUint32(40, len * 2, true);
+    let o = 44;
+    for (let i = 0; i < len; i++, o += 2) {
+      const s = clamp(pcm[i] * gain, -1, 1);
+      view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return new Blob([view], { type: 'audio/wav' });
+  }
+  function stopOndAudio() {
+    const el = OND.audio;
+    OND.audio = null;
+    if (!el) return;
+    detachAudio(el);
+    try { el.pause(); } catch (e) {}
+  }
+  function ondKey(i) {
+    const seg = R.segs[i];
+    if (!seg) return '';
+    return 'ond|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + '|' + seg.lang + '|' + seg.text;
+  }
+  function trimOndCache(preserveKey) {
+    if (OND.cache.size <= OND.cacheMax) return;
+    const curText = R.segs[R.idx] ? R.segs[R.idx].text : '';
+    const nextText = R.segs[R.idx + 1] ? R.segs[R.idx + 1].text : '';
+    OND.cache.forEach((ent, key) => {
+      if (OND.cache.size <= OND.cacheMax) return;
+      if (key === preserveKey) return;
+      if (ent && (ent.el === OND.audio || ent.text === curText || ent.text === nextText)) return;
+      if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} }
+      OND.cache.delete(key);
+    });
+  }
+  function ondEntry(i) {
+    const key = ondKey(i);
+    if (!key) return { url: '', el: null, promise: null, failed: true, text: '' };
+    let ent = OND.cache.get(key);
+    if (ent) return ent;
+    const seg = R.segs[i];
+    ent = { url: '', el: null, promise: null, failed: false, text: seg.text };
+    ent.promise = (async () => {
+      const res = await ondCall('speak', { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
+      const blob = pcmWav(new Float32Array(res.pcm), res.sr || 44100);
+      const url = URL.createObjectURL(blob);
+      const el = document.createElement('audio');
+      el.preload = 'auto';
+      el.src = url;
+      el.load();
+      ent.url = url;
+      ent.el = el;
+      return ent;
+    })();
+    ent.promise.catch((e) => {
+      ent.failed = true;
+      OND.error = (e && e.message) || '음성 생성 실패';
+    });
+    OND.cache.set(key, ent);
+    trimOndCache(key);
+    return ent;
+  }
+  function prefetchOnd(from, count) {
+    if (engineKind() !== 'ond') return;
+    for (let k = 1; k <= (count || 2); k++) {
+      const j = from + k;
+      if (j >= R.segs.length) break;
+      ondEntry(j);
+    }
+  }
+  function setOndStatus(text) {
+    OND.status = text || '';
+    if (engineKind() === 'ond') updatePlayUI();
+  }
+  function startOndAudio(ent, i, my) {
+    const el = ent && ent.el;
+    if (!el) { ondFallback(i); return; }
+    stopOndAudio();
+    stopAiAudio();
+    OND.audio = el;
+    OND.status = '';
+    try { el.currentTime = 0; } catch (e) {}
+    el.playbackRate = clamp(S.rate, 0.25, 4);
+    el.onended = () => {
+      if (my !== speakId || R.paused) return;
+      advanceOnd(i, my);
+    };
+    el.onerror = () => {
+      if (my !== speakId) return;
+      ondFallback(i, '음성을 재생하지 못했어요');
+    };
+    el.onplay = () => {
+      if (my !== speakId) return;
+      R.playing = true; R.paused = false;
+      OND.status = '';
+      updatePlayUI();
+    };
+    el.onpause = () => {
+      if (my !== speakId) return;
+      if (!el.ended) { R.paused = true; updatePlayUI(); }
+    };
+    const pr = el.play();
+    if (pr && pr.catch) pr.catch(() => { if (my === speakId) ondFallback(i, '소리를 켜 주세요'); });
+    prefetchOnd(i, 2);
+    updatePlayUI();
+    saveDocPos();
+  }
+  function advanceOnd(i, my) {
+    if (my !== speakId) return;
+    const n = i + 1;
+    if (n >= R.segs.length) { stopPlayback(true); return; }
+    R.idx = n;
+    ensureRendered(n);
+    highlight(n, -1);
+    const ent = ondEntry(n);
+    if (ent.url && ent.el) startOndAudio(ent, n, my);
+    else speakOndAt(n);
+  }
+  function ondFallback(i, msg) {
+    OND.down = true;
+    stopOndAudio();
+    toast(msg || '무료 AI 음성을 만들지 못해 기기 목소리로 읽어요', 3200);
+    OND.status = '';
+    updatePlayUI();
+    if (speechOK()) speakDeviceAt(i);
+    else { R.playing = false; updatePlayUI(); }
+  }
+  async function speakOndAt(i) {
+    if (!R.doc || !R.segs.length) return;
+    if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
+    if (OND.down) return speakDeviceAt(i);
+    const my = ++speakId;
+    R.idx = i;
+    ensureRendered(i);
+    highlight(i, -1);
+    R.playing = true;
+    R.paused = false;
+    stopEveryAudio();
+    setOndStatus(OND.ready ? '준비…' : '모델 준비…');
+    updatePlayUI();
+    try {
+      if (!OND.ready) await ondPrepare(true);
+    } catch (e) {
+      if (my === speakId) ondFallback(i, '무료 AI 모델을 열지 못했어요');
+      return;
+    }
+    if (my !== speakId) return;
+    if (!OND.ready) { if (speechOK()) speakDeviceAt(i); return; }
+    const ent = ondEntry(i);
+    if (!ent.url) {
+      try { await ent.promise; } catch (e) {}
+    }
+    if (my !== speakId) return;
+    if (!ent.url || !ent.el) { ondFallback(i); return; }
+    startOndAudio(ent, i, my);
+  }
+  function stopEveryAudio() { stopAiAudio(); stopOndAudio(); }
 
   function speakDeviceAt(i) {
     if (!R.doc || !R.segs.length) return;
     if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
     if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
-    stopAiAudio();
+    stopEveryAudio();
     R.idx = i;
     ensureRendered(i);
     highlight(i, -1);
@@ -790,24 +1356,23 @@
   }
   function togglePlay() {
     if (!R.doc) { startReadFromInput(); return; }
-    const ai = S.engine === 'ai' && !AI.down;
-    if (!ai && !speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
+    const k = engineKind();
+    const liveAudio = AI.audio || OND.audio;
+    if (k === 'dev' && !speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
     if (R.playing && R.paused) {
       R.paused = false;
-      if (AI.audio) {
-        const pr = AI.audio.play();
-        if (pr && pr.catch) pr.catch(() => { if (S.engine === 'ai') speakAiAt(R.idx); else speakDeviceAt(R.idx); });
+      if (liveAudio) {
+        const pr = liveAudio.play();
+        if (pr && pr.catch) pr.catch(() => speakAt(R.idx));
         updatePlayUI();
-      } else if (S.engine === 'ai' && !AI.down) {
-        speakAiAt(R.idx);
       } else {
-        speakDeviceAt(R.idx);
+        speakAt(R.idx);
       }
       return;
     }
     if (R.playing) {
-      if (AI.audio) {
-        try { AI.audio.pause(); } catch (e) {}
+      if (liveAudio) {
+        try { liveAudio.pause(); } catch (e) {}
         R.paused = true;
         updatePlayUI();
         saveDocPos();
@@ -817,6 +1382,7 @@
       stopWordPacing();
       try { window.speechSynthesis.cancel(); } catch (e) {}
       setAiStatus('');
+      setOndStatus('');
       R.paused = true;
       updatePlayUI();
       return;
@@ -828,7 +1394,9 @@
     stopWordPacing();
     try { window.speechSynthesis.cancel(); } catch (e) {}
     stopAiAudio();
+    stopOndAudio();
     if (AI.phraseAudio) { detachAudio(AI.phraseAudio); try { AI.phraseAudio.pause(); } catch (e) {} AI.phraseAudio = null; }
+    if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} OND.phraseAudio = null; }
     R.playing = false;
     R.paused = false;
     R.utt = null;
@@ -849,7 +1417,12 @@
     $('pCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length : '0 / 0';
     $('pRate').textContent = Number(S.rate).toFixed(2).replace(/0$/, '') + 'x';
     const pEng = $('pEngine');
-    if (pEng) pEng.textContent = S.engine !== 'ai' ? '기기' : (AI.down ? '기기 전환' : (AI.status || '사람'));
+    if (pEng) {
+      const k = engineKind();
+      if (k === 'srv') pEng.textContent = AI.down ? '기기 전환' : (AI.status || '사람');
+      else if (k === 'ond') pEng.textContent = OND.down ? '기기 전환' : (OND.status || (OND.ready ? '무료 AI' : '무료 AI 준비'));
+      else pEng.textContent = '기기';
+    }
     if ($('lbCount')) $('lbCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length + ' 문장' : '0 / 0 문장';
     if ($('lbPlayIco')) {
       $('lbPlayIco').textContent = R.playing ? (R.paused ? '▶' : '❚❚') : '▶';
@@ -953,8 +1526,34 @@
   async function speakPhrase(text) {
     const t = String(text || '').trim();
     if (!t) return;
-    if (R.playing || AI.audio) stopPlayback(false);
-    if (S.engine === 'ai' && !AI.down && String(S.tts.key || '').trim()) {
+    if (R.playing || AI.audio || OND.audio) stopPlayback(false);
+    const k = engineKind();
+    if (k === 'ond') {
+      try {
+        OND.status = '준비…';
+        updatePlayUI();
+        if (!OND.ready) await ondPrepare(true);
+        const lang = detectLang(t);
+        const res = await ondCall('speak', { text: t, lang: lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
+        const blob = pcmWav(new Float32Array(res.pcm), res.sr || 44100);
+        const url = URL.createObjectURL(blob);
+        if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} }
+        const el = new Audio(url);
+        el.playbackRate = clamp(S.rate, 0.25, 4);
+        el.onended = () => { detachAudio(el); try { URL.revokeObjectURL(url); } catch (e) {} };
+        OND.phraseAudio = el;
+        OND.status = '';
+        const pr = el.play();
+        if (pr && pr.catch) await pr.catch(() => {});
+        updatePlayUI();
+        return;
+      } catch (e) {
+        OND.status = '';
+        updatePlayUI();
+        toast('무료 AI 음성을 만들지 못해 기기 목소리로 읽어요');
+      }
+    }
+    if (k === 'srv' && !AI.down && String(S.tts.key || '').trim()) {
       try {
         const model = readModel();
         const blob = await serverTts(t, (r) => { AI.route = r; }, model, readVoice());
@@ -999,16 +1598,28 @@
   function renderLandVoice() {
     const sel = $('lbVoice');
     if (!sel) return;
-    const list = AI_VOICES[readModel()] || [];
-    let html = '<option value="device">기기 목소리 (무료)</option>';
-    html += list.map((v) => '<option value="ai:' + esc(v[0]) + '">사람 · ' + esc(v[1].replace(/^[^ ]+ · /, '')) + '</option>').join('');
+    const k = engineKind();
+    const lang = (R.segs[R.idx] && R.segs[R.idx].lang) || 'ko';
+    let html = '<optgroup label="무료 AI (기기 안) · 우선">' +
+      ST_STYLE_IDS.map((id) => '<option value="ond:' + id + '">' + esc(ST_STYLE_NAME[id]) + '</option>').join('') +
+      '</optgroup>';
+    const devs = voicesFor(lang);
+    html += '<optgroup label="기기·Edge 목소리 (무료)"><option value="dev:">자동 선택 (' + esc(lang.toUpperCase()) + ')</option>' +
+      devs.map((v) => '<option value="dev:' + esc(v.voiceURI) + '">' + esc(v.name.replace(/^Microsoft /, '')) + ' · ' + esc(voiceTier(v)) + '</option>').join('') +
+      '</optgroup>';
+    html += '<optgroup label="서버 AI (크레딧)">' +
+      (AI_VOICES[readModel()] || []).map((v) => '<option value="srv:' + esc(v[0]) + '">' + esc(v[1].replace(/^[^ ]+ · /, '')) + '</option>').join('') +
+      '</optgroup>';
     sel.innerHTML = html;
-    sel.value = S.engine === 'device' ? 'device' : 'ai:' + readVoice();
+    const autoDev = S.voices[lang] || '';
+    sel.value = k === 'ond' ? 'ond:' + S.ondVoice : (k === 'srv' ? 'srv:' + readVoice() : 'dev:' + autoDev);
   }
   function applyRateToPlayers() {
     const r = clamp(S.rate, 0.25, 4);
     if (AI.audio) { try { AI.audio.playbackRate = r; } catch (e) {} }
+    if (OND.audio) { try { OND.audio.playbackRate = r; } catch (e) {} }
     if (AI.phraseAudio) { try { AI.phraseAudio.playbackRate = r; } catch (e) {} }
+    if (OND.phraseAudio) { try { OND.phraseAudio.playbackRate = r; } catch (e) {} }
   }
   function setRate(v, silent) {
     S.rate = Number(v);
@@ -1017,8 +1628,8 @@
     if ($('rateRange')) $('rateRange').value = String(S.rate);
     if ($('pRate')) $('pRate').textContent = rateLabel();
     renderLandRate();
-    if (AI.audio || AI.phraseAudio) applyRateToPlayers();
-    else if (R.playing && !R.paused && !(S.engine === 'ai' && !AI.down)) speakDeviceAt(R.idx);
+    if (AI.audio || AI.phraseAudio || OND.audio || OND.phraseAudio) applyRateToPlayers();
+    else if (R.playing && !R.paused && engineKind() === 'dev') speakDeviceAt(R.idx);
     if (!silent) toast('읽기 속도 ' + rateLabel());
   }
   function cycleRate() {
@@ -1027,31 +1638,33 @@
     setRate(RATE_STEPS[(idx + 1) % RATE_STEPS.length]);
   }
   function renderEngineUI() {
-    const ai = S.engine !== 'device';
+    const k = engineKind();
     const chip = $('btnEngineChip');
     if (chip) {
-      chip.textContent = ai ? '🔊 사람 목소리' : '📣 기기 목소리';
-      chip.classList.toggle('active', ai);
+      chip.textContent = k === 'ond' ? '🎧 무료 AI' : (k === 'srv' ? '🔊 서버 AI' : '📣 기기·Edge');
+      chip.classList.toggle('active', k !== 'dev');
     }
-    qsa('#engineSeg .seg-btn').forEach((b) => b.classList.toggle('active', (b.dataset.engine === 'ai') === ai));
-    if ($('engineModelRow')) $('engineModelRow').hidden = !ai;
-    if ($('engineVoiceRow')) $('engineVoiceRow').hidden = !ai;
-    if ($('engineHint')) {
-      $('engineHint').textContent = ai
-        ? '사람 목소리는 문장마다 서버에서 음성을 만들어 이어 읽어요. 읽는 글이 중계 서버를 거치고 글자 수만큼 크레딧을 써요(짧은 문장 하나 대략 1원 안팎). 연결이 안 되면 자동으로 기기 목소리로 넘어가요.'
-        : '기기 목소리는 인터넷·크레딧 없이 무료로 읽어요. 대신 조금 더 기계적인 소리예요.';
-    }
-    if ($('pEngine')) $('pEngine').textContent = ai ? (AI.status || '사람') : '기기';
+    qsa('#engineSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.engine === k));
+    if ($('ondRows')) $('ondRows').hidden = k !== 'ond';
+    if ($('devRows')) $('devRows').hidden = k !== 'dev';
+    if ($('srvRows')) $('srvRows').hidden = k !== 'srv';
+    if ($('engineHint')) $('engineHint').textContent = '서버 AI는 문장마다 서버에서 음성을 만들어 이어 읽어요. 읽는 글이 중계 서버를 거치고 글자 수만큼 크레딧을 써요(짧은 문장 하나 대략 1원 안팎). 연결이 안 되면 자동으로 기기 목소리로 넘어가요.';
+    renderOndStatus();
+    updatePlayUI();
   }
   function setEngine(eng, silent) {
-    S.engine = eng === 'device' ? 'device' : 'ai';
+    S.engine = (eng === 'ond' || eng === 'srv') ? eng : 'dev';
     AI.down = false;
     AI.error = '';
+    OND.down = false;
     saveSettings();
     renderEngineUI();
     renderLandVoice();
     updatePlayUI();
-    if (!silent) toast(S.engine === 'ai' ? '사람 목소리로 읽어요' : '기기 목소리로 읽어요 (무료)');
+    if (!silent) {
+      const k = engineKind();
+      toast(k === 'srv' ? '서버 AI 목소리로 읽어요 (크레딧)' : (k === 'ond' ? '무료 AI 목소리로 읽어요 (기기 안)' : '기기·Edge 목소리로 읽어요 (무료)'));
+    }
     if (R.doc && R.playing && !R.paused) {
       const at = R.idx;
       stopPlayback(false);
@@ -1063,6 +1676,114 @@
   function clearAiCache() {
     AI.cache.forEach((ent) => { if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
     AI.cache.clear();
+  }
+  function clearOndAudioCache() {
+    OND.cache.forEach((ent) => { if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
+    OND.cache.clear();
+  }
+  function restartIfPlaying() {
+    if (R.doc && R.playing && !R.paused) { const at = R.idx; stopPlayback(false); speakAt(at); }
+  }
+  function applyVoiceChoice(value) {
+    if (!value) return;
+    const lang = (R.segs[R.idx] && R.segs[R.idx].lang) || 'ko';
+    if (value.indexOf('ond:') === 0) {
+      const id = value.slice(4);
+      if (ST_STYLE_IDS.indexOf(id) < 0) return;
+      const changed = S.ondVoice !== id;
+      S.ondVoice = id;
+      saveSettings();
+      if (changed) clearOndAudioCache();
+      setEngine('ond', true);
+      toast('무료 AI · ' + (ST_STYLE_NAME[id] || id));
+      restartIfPlaying();
+    } else if (value.indexOf('srv:') === 0) {
+      S.readVoice = value.slice(4);
+      saveSettings();
+      clearAiCache();
+      setEngine('srv', true);
+      toast('서버 AI · ' + readVoice());
+      restartIfPlaying();
+    } else if (value.indexOf('dev:') === 0) {
+      const uri = value.slice(4);
+      if (uri) S.voices[lang] = uri; else delete S.voices[lang];
+      saveSettings();
+      renderVoiceRows();
+      setEngine('dev', true);
+      toast(uri ? '기기 목소리 · ' + ((allVoices.find((v) => v.voiceURI === uri) || {}).name || '선택') : '기기 목소리 자동 선택');
+      restartIfPlaying();
+    }
+  }
+  function setOndVoice(id) {
+    if (ST_STYLE_IDS.indexOf(id) < 0) return;
+    if (S.ondVoice !== id) clearOndAudioCache();
+    S.ondVoice = id;
+    saveSettings();
+    renderOndControls();
+    renderLandVoice();
+    if (engineKind() === 'ond') restartIfPlaying();
+  }
+  function renderOndControls() {
+    const vSel = $('setOndVoice'), sSel = $('setOndSteps'), gpu = $('setOndGpu');
+    if (vSel) {
+      vSel.innerHTML = ST_STYLE_IDS.map((id) => '<option value="' + id + '"' + (id === S.ondVoice ? ' selected' : '') + '>' + esc(ST_STYLE_NAME[id]) + '</option>').join('');
+    }
+    if (sSel) sSel.value = String(Number(S.ondSteps) === 4 ? 4 : 8);
+    if (gpu) gpu.checked = !!S.ondGpu;
+    renderOndStatus();
+  }
+
+  /* ───────────── 목소리 바로 바꾸기 (읽기 화면) ───────────── */
+  function openVoiceSheet() {
+    const k = engineKind();
+    const lang = (R.segs[R.idx] && R.segs[R.idx].lang) || 'ko';
+    let list = '';
+    const row = (v, name, sub, on) => '<button class="vs-row' + (on ? ' on' : '') + '" data-v="' + esc(v) + '">' +
+      '<span class="vs-name">' + esc(name) + '</span><span class="vs-sub">' + esc(sub) + '</span>' +
+      '<span class="vs-ck">' + (on ? '✓' : '') + '</span></button>';
+    if (k === 'ond') {
+      list = '<div class="vs-group">무료 AI 목소리 (기기 안, 크레딧 0원)</div>' +
+        ST_STYLE_IDS.map((id) => row('ond:' + id, ST_STYLE_NAME[id], '한국어 · 영어 · 일본어', id === S.ondVoice)).join('');
+    } else if (k === 'srv') {
+      list = '<div class="vs-group">서버 AI 목소리 (크레딧 사용)</div>' +
+        (AI_VOICES[readModel()] || []).map((v) => row('srv:' + v[0], v[1], readModel(), v[0] === readVoice())).join('');
+    } else {
+      const devs = voicesFor(lang);
+      list = '<div class="vs-group">' + esc((LANGS[lang] || LANGS.ko).name) + ' 기기 목소리</div>' +
+        row('dev:', '자동 선택', '가장 자연스러운 목소리를 골라요', !S.voices[lang]) +
+        (devs.length ? devs.map((v) => row('dev:' + v.voiceURI, v.name.replace(/^Microsoft /, ''), (v.lang || '') + ' · ' + voiceTier(v), S.voices[lang] === v.voiceURI)).join('')
+          : '<p class="hint" style="margin:8px 2px">이 브라우저에서 기기 목소리를 찾지 못했어요. Edge나 기기 TTS 음성을 확인해 주세요.</p>');
+    }
+    const note = k === 'ond'
+      ? (OND.state === 'ready' ? '이 기기에서 바로 만들어요. 처음 문장은 몇 초 걸릴 수 있어요.' : (OND.state === 'loading' ? '모델 준비 중 ' + OND.pct + '%' : '모델(약 398MB)을 한 번 받아야 해요.'))
+      : (k === 'dev' ? '크레딧 0원. 목록에 자연 음성(Edge)이 있으면 그게 가장 좋아요.' : '글자 수만큼 크레딧을 써요. 연결이 안 되면 기기 목소리로 넘어가요.');
+    openSheet('<h3>목소리</h3>' +
+      '<div class="seg seg3" id="vsSeg">' +
+      '<button class="seg-btn' + (k === 'ond' ? ' active' : '') + '" data-engine="ond">무료 AI</button>' +
+      '<button class="seg-btn' + (k === 'dev' ? ' active' : '') + '" data-engine="dev">기기·Edge</button>' +
+      '<button class="seg-btn' + (k === 'srv' ? ' active' : '') + '" data-engine="srv">서버 AI</button>' +
+      '</div>' +
+      '<div class="vs-list">' + list + '</div>' +
+      '<p class="hint" id="vsHint" style="margin-top:10px">' + esc(note) + '</p>' +
+      (k === 'ond' && OND.state !== 'ready' ? '<button class="btn primary grow" id="vsOndLoad" style="margin-top:8px">모델 받기 (약 398MB)</button>' : '') +
+      '<div class="row gap" style="margin-top:10px"><button class="btn ghost grow" id="vsMore">설정에서 자세히</button><button class="btn ghost grow" id="vsClose">닫기</button></div>');
+    qsa('#sheetBody .vs-row').forEach((b) => b.addEventListener('click', () => {
+      applyVoiceChoice(b.dataset.v);
+      closeSheet();
+    }));
+    qsa('#vsSeg .seg-btn').forEach((b) => b.addEventListener('click', () => {
+      setEngine(b.dataset.engine, true);
+      openVoiceSheet();
+    }));
+    const more = $('vsMore');
+    if (more) more.addEventListener('click', () => { closeSheet(); switchView('set'); renderEngineUI(); });
+    const cl = $('vsClose');
+    if (cl) cl.addEventListener('click', closeSheet);
+    const ld = $('vsOndLoad');
+    if (ld) ld.addEventListener('click', async () => {
+      closeSheet();
+      try { await ondPrepare(true); toast('무료 AI 준비 완료'); } catch (e) { toast('모델을 열지 못했어요: ' + ((e && e.message) || '오류'), 3600); }
+    });
   }
   async function previewAiVoice() {
     const out = $('engineHint');
@@ -1480,8 +2201,59 @@
       if (cl) cl.addEventListener('click', closeSheet);
     }
   }
-  function exportSheetHtml(format, chars, chunks) {
-    return '<h3>' + (format === 'wav' ? 'WAV' : 'MP3') + '로 저장</h3>' +
+  /* ── 무료 AI(온디바이스)로 WAV 저장 ── */
+  function exportOndWav(scope) {
+    if (!R.doc) { toast('읽을 글을 먼저 열어 주세요'); return; }
+    const segs = scope === 'sentence' ? [R.segs[R.idx]].filter(Boolean) : R.segs.slice();
+    if (!segs.length) { toast('저장할 문장이 없어요'); return; }
+    const chars = segs.reduce((a, s) => a + s.text.length, 0);
+    openSheet('<h3>무료 AI로 WAV 저장</h3>' +
+      '<p class="hint">' + nf(chars) + '자 · ' + segs.length + '문장 · ' + esc(ST_STYLE_NAME[S.ondVoice] || S.ondVoice) + ' · ' + (Number(S.ondSteps) === 4 ? '빠름(4단계)' : '표준(8단계)') + '</p>' +
+      '<div class="note" style="margin-top:10px">이 기기에서 계산해요. 크레딧은 들지 않고, 398MB 모델을 받아 두지 않았으면 먼저 받아요.</div>' +
+      (segs.length > 30 ? '<p class="hint" style="margin-top:8px">문장이 많으면 만드는 데 시간이 꽤 걸려요. 화면을 켜 두세요.</p>' : '') +
+      '<div class="row gap" style="margin-top:14px"><button class="btn primary grow" id="ondExGo">만들기</button><button class="btn ghost grow" id="ondExNo">취소</button></div>');
+    $('ondExNo').addEventListener('click', closeSheet);
+    $('ondExGo').addEventListener('click', () => runOndExport(segs));
+  }
+  async function runOndExport(segs) {
+    openSheet('<h3>무료 AI로 WAV 저장</h3><div class="progress-box" style="margin-top:10px"><div class="bar"><i id="ondExBar"></i></div><span id="ondExStat">준비 중…</span></div><div class="row gap" style="margin-top:14px"><button class="btn ghost grow" id="ondExCancel">취소</button></div>');
+    const bar = $('ondExBar'), stat = $('ondExStat');
+    let cancelled = false;
+    $('ondExCancel').addEventListener('click', () => { cancelled = true; stat.textContent = '취소하는 중…'; });
+    try {
+      if (!OND.ready) { stat.textContent = '모델 준비 중…'; await ondPrepare(true); }
+      const parts = [];
+      let sr = 44100;
+      for (let i = 0; i < segs.length; i++) {
+        if (cancelled) throw new Error('cancelled');
+        stat.textContent = (i + 1) + ' / ' + segs.length + ' 문장 만드는 중…';
+        bar.style.width = Math.round((i / segs.length) * 100) + '%';
+        const res = await ondCall('speak', { text: segs[i].text, lang: segs[i].lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
+        sr = res.sr || sr;
+        parts.push(new Float32Array(res.pcm));
+        bar.style.width = Math.round(((i + 1) / segs.length) * 100) + '%';
+      }
+      if (!parts.length) throw new Error('내보낼 문장이 없어요');
+      const gap = Math.floor(0.22 * sr);
+      const total = parts.reduce((a, p) => a + p.length, 0) + gap * (parts.length - 1);
+      const all = new Float32Array(total);
+      let off = 0;
+      parts.forEach((p, i) => { all.set(p, off); off += p.length; if (i < parts.length - 1) off += gap; });
+      const blob = pcmWav(all, sr);
+      const stem = (R.doc.title || 'saytext').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').slice(0, 36).trim() || 'saytext';
+      const url = URL.createObjectURL(blob);
+      openSheet('<h3>완성됐어요</h3><p class="hint">' + esc(stem) + '.wav · ' + (blob.size / 1048576).toFixed(1) + 'MB · ' + Math.round(all.length / sr) + '초</p>' +
+        '<audio class="audio-preview" controls src="' + url + '"></audio>' +
+        '<div class="row gap" style="margin-top:12px"><a class="btn primary grow" id="ondExDl" href="' + url + '" download="' + esc(stem) + '.wav">파일로 저장</a><button class="btn ghost" id="ondExDone">닫기</button></div>');
+      $('ondExDone').addEventListener('click', closeSheet);
+    } catch (e) {
+      const msg = e && e.message === 'cancelled' ? '취소했어요.' : 'WAV를 만들지 못했어요: ' + ((e && e.message) || '오류');
+      openSheet('<h3>무료 AI로 WAV 저장</h3><div class="note warn">' + esc(msg) + '</div><div class="row gap" style="margin-top:12px"><button class="btn ghost grow" id="ondExClose">닫기</button></div>');
+      $('ondExClose').addEventListener('click', closeSheet);
+    }
+  }
+
+  function exportSheetHtml(format, chars, chunks) {    return '<h3>' + (format === 'wav' ? 'WAV' : 'MP3') + '로 저장</h3>' +
       '<p class="hint">' + nf(chars) + '자 · 요청 ' + chunks + '회</p>';
   }
   function doneSheetHtml(url, filename, size, secs, chunks) {
@@ -2106,9 +2878,10 @@
     // more sheet
     $('btnMore').addEventListener('click', () => {
       openSheet('<h3>더보기</h3><div class="sheet-list">' +
-        '<button class="sheet-item" data-act="mp3"><span class="si-ico">🎧</span><span>이 글 전체 MP3로 저장</span></button>' +
-        '<button class="sheet-item" data-act="wav"><span class="si-ico">💾</span><span>이 글 전체 WAV로 저장</span></button>' +
-        '<button class="sheet-item" data-act="sentence"><span class="si-ico">🔉</span><span>지금 문장만 음성 저장</span></button>' +
+        '<button class="sheet-item" data-act="mp3"><span class="si-ico">🎧</span><span>이 글 전체 MP3로 저장 (서버)</span></button>' +
+        '<button class="sheet-item" data-act="wav"><span class="si-ico">💾</span><span>이 글 전체 WAV로 저장 (서버)</span></button>' +
+        '<button class="sheet-item" data-act="ondwav"><span class="si-ico">🎁</span><span>무료 AI로 이 글 WAV 저장 (온디바이스)</span></button>' +
+        '<button class="sheet-item" data-act="ondsent"><span class="si-ico">🔉</span><span>지금 문장만 음성 저장</span></button>' +
         '<hr>' +
         '<button class="sheet-item" data-act="rename"><span class="si-ico">✎</span><span>제목 바꾸기</span></button>' +
         '<button class="sheet-item" data-act="copy"><span class="si-ico">⧉</span><span>글 전체 복사</span></button>' +
@@ -2123,6 +2896,8 @@
         closeSheet();
         if (act === 'mp3') exportAudio('mp3', 'all');
         else if (act === 'wav') exportAudio('wav', 'all');
+        else if (act === 'ondwav') exportOndWav('all');
+        else if (act === 'ondsent') exportOndWav('sentence');
         else if (act === 'sentence') exportAudio('mp3', 'sentence');
         else if (act === 'copy') { try { await navigator.clipboard.writeText(R.doc.paras.map((p) => p.text).join('\n')); toast('복사했어요'); } catch (e) { toast('복사 실패'); } }
         else if (act === 'txt') downloadText(R.doc.paras.map((p) => p.text).join('\n\n'), (R.doc.title || 'saytext') + '.txt');
@@ -2253,6 +3028,33 @@
     $('btnTestVoice').addEventListener('click', () => speakPhrase('안녕하세요. 지금 목소리로 읽고 있어요. Hello, this is a test.'));
     $('btnPreviewAi').addEventListener('click', previewAiVoice);
 
+    // 온디바이스 무료 AI 설정
+    renderOndControls();
+    if ($('setOndVoice')) $('setOndVoice').addEventListener('change', (e) => setOndVoice(e.target.value));
+    if ($('setOndSteps')) $('setOndSteps').addEventListener('change', (e) => {
+      S.ondSteps = Number(e.target.value) === 4 ? 4 : 8;
+      saveSettings();
+      clearOndAudioCache();
+      toast('음질 단계 ' + S.ondSteps + '단계');
+      if (engineKind() === 'ond') restartIfPlaying();
+    });
+    if ($('setOndGpu')) $('setOndGpu').addEventListener('change', (e) => {
+      S.ondGpu = e.target.checked;
+      saveSettings();
+      toast(S.ondGpu ? '다음에 모델을 열 때 GPU를 먼저 시도해요' : 'CPU로 계산해요');
+    });
+    if ($('btnOndLoad')) $('btnOndLoad').addEventListener('click', async () => {
+      try { await ondPrepare(true); toast('무료 AI 준비 완료'); } catch (e) { toast('모델을 열지 못했어요: ' + ((e && e.message) || '오류'), 3600); }
+    });
+    if ($('btnOndClear')) $('btnOndClear').addEventListener('click', async () => {
+      await ondClearModels();
+      toast('받아 둔 모델을 지웠어요 (약 398MB 확보)');
+    });
+    if ($('btnOndPreview')) $('btnOndPreview').addEventListener('click', () => {
+      if (engineKind() !== 'ond') setEngine('ond', true);
+      speakPhrase('안녕하세요. 이 목소리로 책을 읽어 드릴게요. 오늘은 날씨가 좋네요.');
+    });
+
     // 읽기 목소리 엔진 · 속도 버튼
     renderEngineUI();
     renderReadModelOptions();
@@ -2263,17 +3065,11 @@
     $('lbNext').addEventListener('click', () => jump(1));
     $('lbRate').addEventListener('change', (e) => setRate(Number(e.target.value)));
     $('lbVoice').addEventListener('change', (e) => {
-      const v = e.target.value;
-      if (v === 'device') setEngine('device');
-      else {
-        const id = v.replace(/^ai:/, '');
-        if (S.readVoice !== id) { S.readVoice = id; saveSettings(); clearAiCache(); }
-        setEngine('ai');
-      }
+      applyVoiceChoice(e.target.value);
       renderLandVoice();
     });
-    $('btnEngineChip').addEventListener('click', () => setEngine(S.engine === 'ai' ? 'device' : 'ai'));
-    $('pEngine').addEventListener('click', () => setEngine(S.engine === 'ai' ? 'device' : 'ai'));
+    $('btnEngineChip').addEventListener('click', openVoiceSheet);
+    $('pEngine').addEventListener('click', openVoiceSheet);
     qsa('#engineSeg .seg-btn').forEach((b) => b.addEventListener('click', () => setEngine(b.dataset.engine)));
     $('pRate').addEventListener('click', cycleRate);
     $('btnFilePicker').addEventListener('click', openFilePicker);
@@ -2386,6 +3182,8 @@
       voices: allVoices.length,
       rate: S.rate,
       engine: S.engine,
+      ondVoice: S.ondVoice,
+      ond: { state: OND.state, ready: OND.ready, pct: OND.pct, backend: OND.backend, error: OND.error, cache: OND.cache.size, audio: OND.audio ? { paused: OND.audio.paused, t: Math.round((OND.audio.currentTime || 0) * 10) / 10, dur: OND.audio.duration } : null },
       readModel: readModel(),
       readVoice: readVoice(),
       ai: {
@@ -2402,6 +3200,22 @@
     window.__saytextLib = async () => {
       try { return (await idbAll('items')).map((i) => ({ id: i.id, title: i.title, type: i.type, paras: (i.paras || []).length })); }
       catch (e) { return []; }
+    };
+    window.__saytextOnd = {
+      prepare: (gpu) => { if (typeof gpu === 'boolean') S.ondGpu = gpu; return ondPrepare(true); },
+      synth: (text, lang) => ondCall('speak', { text: text, lang: lang || 'ko', voice: S.ondVoice, steps: Number(S.ondSteps) || 8 }),
+      cached: ondModelsCached,
+      clear: ondClearModels,
+      state: () => ({ state: OND.state, pct: OND.pct, backend: OND.backend, ready: OND.ready, error: OND.error }),
+      playText: async (text, lang) => {
+        const res = await ondCall('speak', { text: text, lang: lang || 'ko', voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
+        const url = URL.createObjectURL(pcmWav(new Float32Array(res.pcm), res.sr || 44100));
+        const el = new Audio(url);
+        stopOndAudio();
+        OND.audio = el;
+        await el.play().catch(() => {});
+        return { url: url, secs: new Float32Array(res.pcm).length / (res.sr || 44100), sr: res.sr };
+      }
     };
 
     // service worker
@@ -2445,7 +3259,7 @@
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
       '<dt>버전</dt><dd>1.1.0</dd>' +
-      '<dt>읽기 목소리</dt><dd>' + (S.engine === 'ai' ? '사람 목소리 (AI)' : '기기 목소리') + '</dd>' +
+      '<dt>읽기 목소리</dt><dd>' + (engineKind() === 'srv' ? '서버 AI' : (engineKind() === 'ond' ? '무료 AI (기기 안)' : '기기·Edge 목소리')) + '</dd>' +
       '<dt>음성 읽기</dt><dd>' + (hasSynth ? '지원 (' + allVoices.length + '개)' : '미지원') + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
       '<dt>저장 공간</dt><dd>기기 내부(IndexedDB)</dd>' +

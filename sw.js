@@ -1,10 +1,10 @@
 /* SayText service worker — 앱 껍데기만 캐시. 외부 CDN/API는 건드리지 않음. */
-const CACHE = 'saytext-shell-v6';
+const CACHE = 'saytext-shell-v7';
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=15',
-  './app.js?v=15',
+  './styles.css?v=16',
+  './app.js?v=16',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png',
@@ -31,7 +31,7 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   let url;
   try { url = new URL(req.url); } catch (err) { return; }
-  // 외부 도메인(CDN, API, 중계 서버)은 서비스 워커가 가로채지 않는다.
+  // 외부 도메인(CDN, API, 중계 서버, 모델 파일)은 서비스 워커가 가로채지 않는다.
   if (url.origin !== self.location.origin) return;
 
   if (req.mode === 'navigate') {

@@ -14,7 +14,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./styles.css?v=15">
+<link rel="stylesheet" href="./styles.css?v=16">
 </head>
 <body>
 
@@ -233,20 +233,64 @@
   <section class="view" id="view-set" hidden>
     <div class="card">
       <h3>읽기 목소리</h3>
-      <div class="seg" id="engineSeg">
-        <button class="seg-btn active" data-engine="ai">사람 목소리 (AI)</button>
-        <button class="seg-btn" data-engine="device">기기 목소리 (무료)</button>
+      <div class="seg seg3" id="engineSeg">
+        <button class="seg-btn" data-engine="ond">무료 AI</button>
+        <button class="seg-btn" data-engine="dev">기기·Edge</button>
+        <button class="seg-btn" data-engine="srv">서버 AI</button>
       </div>
-      <label class="field-col" id="engineModelRow">
-        <span class="field-label">사람 목소리 모델</span>
-        <select id="setReadModel" class="select wide"></select>
-      </label>
-      <label class="field-col" id="engineVoiceRow">
-        <span class="field-label">목소리</span>
-        <select id="setReadVoice" class="select wide"></select>
-      </label>
-      <p class="hint" id="engineHint"></p>
-      <button class="btn ghost sm" id="btnPreviewAi">이 목소리로 들어보기</button>
+
+      <!-- 무료 AI (온디바이스) -->
+      <div id="ondRows" hidden>
+        <label class="field-col">
+          <span class="field-label">목소리 (한국어·영어·일본어 등 31개 언어)</span>
+          <select id="setOndVoice" class="select wide"></select>
+        </label>
+        <label class="field-col">
+          <span class="field-label">음질 단계</span>
+          <select id="setOndSteps" class="select wide">
+            <option value="8">표준 (8단계) · 자연스러움</option>
+            <option value="4">빠름 (4단계) · 두 배 빠름</option>
+          </select>
+        </label>
+        <label class="switch-row">
+          <span>GPU 가속 (실험적)</span>
+          <input type="checkbox" id="setOndGpu" class="switch">
+        </label>
+        <div class="progress-box" id="ondProgress" hidden>
+          <div class="bar"><i id="ondBar"></i></div>
+          <span id="ondProgressText">준비 중…</span>
+        </div>
+        <p class="hint" id="ondHint"></p>
+        <div class="row gap wrap" style="margin-top:8px">
+          <button class="btn ghost sm grow" id="btnOndLoad">모델 받기 (약 398MB)</button>
+          <button class="btn ghost sm grow" id="btnOndPreview">들어보기</button>
+          <button class="btn ghost sm grow" id="btnOndClear">모델 지우기</button>
+        </div>
+      </div>
+
+      <!-- 기기 · Edge 목소리 -->
+      <div id="devRows" hidden>
+        <p class="hint" id="devHint"></p>
+        <div class="field-col" style="margin-top:8px">
+          <span class="field-label">언어별 기기 목소리</span>
+          <div id="voiceRows" class="voice-rows"></div>
+        </div>
+        <button class="btn ghost sm" id="btnTestVoice">이 목소리로 들어보기</button>
+      </div>
+
+      <!-- 서버 AI -->
+      <div id="srvRows" hidden>
+        <label class="field-col">
+          <span class="field-label">사람 목소리 모델</span>
+          <select id="setReadModel" class="select wide"></select>
+        </label>
+        <label class="field-col">
+          <span class="field-label">목소리</span>
+          <select id="setReadVoice" class="select wide"></select>
+        </label>
+        <p class="hint" id="engineHint"></p>
+        <button class="btn ghost sm" id="btnPreviewAi">이 목소리로 들어보기</button>
+      </div>
     </div>
 
     <div class="card">
@@ -259,11 +303,6 @@
         <span>높낮이 <b id="pitchVal">1.0</b></span>
         <input type="range" id="pitchRange" min="0" max="2" step="0.05" value="1">
       </label>
-      <div class="field-col">
-        <span class="field-label">언어별 기기 목소리</span>
-        <div id="voiceRows" class="voice-rows"></div>
-      </div>
-      <button class="btn ghost sm" id="btnTestVoice">이 목소리로 들어보기</button>
     </div>
 
     <div class="card">
@@ -398,6 +437,6 @@ window.addEventListener('error', function (e) {
   d.textContent = '오류: ' + (e.message || '') + ' @' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || '');
 });
 </script>
-<script src="./app.js?v=15"></script>
+<script src="./app.js?v=16"></script>
 </body>
 </html>
