@@ -200,6 +200,7 @@
     if (v && v.length) {
       allVoices = v.slice();
       renderVoiceRows();
+      renderAbout();
       const badge = $('brandSub');
       if (badge && !badge.dataset.locked) badge.textContent = '음성 ' + allVoices.length + '개 준비됨';
     }
