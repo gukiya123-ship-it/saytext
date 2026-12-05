@@ -631,6 +631,7 @@
     if (!min) {
       R.sleepEnd = 0;
       $('sleepHint').textContent = '지금은 꺼져 있어요.';
+      $('pSleep').textContent = '⏱';
       qsa('#sleepRow .chip').forEach((c) => c.classList.toggle('active', c.dataset.min === '0'));
       return;
     }
@@ -1011,6 +1012,7 @@
     let cancelled = false;
     cancel.addEventListener('click', () => { cancelled = true; stat.textContent = '취소하는 중…'; });
     const blobs = [];
+    let srcType = '';
     const t0 = Date.now();
     try {
       for (let i = 0; i < chunks.length; i++) {
@@ -1018,13 +1020,15 @@
         stat.textContent = '음성 만드는 중… ' + (i + 1) + ' / ' + chunks.length + ' (경로: ' + (window.__lastTtsRoute || '—') + ')';
         bar.style.width = Math.round((i / chunks.length) * 100) + '%';
         const blob = await serverTts(chunks[i], (route) => { window.__lastTtsRoute = route; });
+        if (!srcType) srcType = (blob.type || '').toLowerCase();
         blobs.push(await blob.arrayBuffer());
         bar.style.width = Math.round(((i + 1) / chunks.length) * 100) + '%';
       }
       const merged = mergeBuffers(blobs);
       const stem = (R.doc.title || 'saytext').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').slice(0, 36).trim();
+      const needWav = format === 'wav' || srcType.indexOf('wav') >= 0;
       let outBlob, ext;
-      if (format === 'wav') {
+      if (needWav) {
         stat.textContent = 'WAV로 변환 중…';
         const parts = [];
         let sr = 0;
@@ -1754,7 +1758,9 @@
 
     // tts settings
     $('setTtsModel').value = S.tts.model;
+    if (!$('setTtsModel').value) { S.tts.model = 'tts-1'; $('setTtsModel').value = 'tts-1'; saveSettings(); }
     $('setTtsVoice').value = S.tts.voice;
+    if (!$('setTtsVoice').value) { S.tts.voice = 'nova'; $('setTtsVoice').value = 'nova'; saveSettings(); }
     $('setTtsBase').value = S.tts.base;
     $('setTtsKey').value = S.tts.key;
     $('setTtsRelays').value = (S.tts.relays || []).join('\n');
