@@ -1,10 +1,11 @@
 /* SayText service worker — 앱 껍데기만 캐시. 외부 CDN/API는 건드리지 않음. */
-const CACHE = 'saytext-shell-v12';
+const CACHE = 'saytext-shell-v13';
+const PREFIX = 'saytext-shell-';
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=21',
-  './app.js?v=21',
+  './styles.css?v=22',
+  './app.js?v=22',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png',
@@ -20,8 +21,9 @@ self.addEventListener('install', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
+    /* 앱 껍데기 캐시만 정리한다. 모델 캐시(saytext-supertonic3-v1)는 지우지 않는다. */
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.indexOf(PREFIX) === 0 && k !== CACHE).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
