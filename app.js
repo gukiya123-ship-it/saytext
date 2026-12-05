@@ -1181,7 +1181,7 @@
     if (txt && loading) txt.textContent = OND.phase + ' ' + OND.pct + '%';
     if (hint) {
       if (loading) hint.textContent = '처음 한 번만 받아요 (약 398MB). 받아 둔 모델은 이 기기에 남아 다음에는 바로 읽어요.';
-      else if (OND.state === 'ready') hint.textContent = '이 기기에서만 계산해요. 인터넷·크레딧 없이 44.1kHz 음성으로 읽어요.' + (OND.backend ? ' · ' + (OND.backend === 'webgpu' ? 'GPU' : 'CPU') : '') + (OND.cachedOk === false ? ' (저장 공간이 부족해 모델을 기기에 남기지 못했어요.)' : '');
+      else if (OND.state === 'ready') hint.textContent = '이 기기에서만 계산해요. 인터넷·크레딧 없이 44.1kHz 음성으로 읽어요.' + (OND.backend ? ' · ' + (OND.backend === 'webgpu' ? 'GPU' : 'CPU') : '') + (OND.cachedOk === false ? ' (저장 공간이 부족해 모델을 기기에 남기지 못했어요.)' : '') + (Number(S.ondSteps) === 4 ? '' : ' 휴대폰에서 소리가 끊기면 음질 단계를 빠름(4단계)으로 바꿔 보세요.');
       else if (OND.state === 'error') hint.textContent = '모델을 열지 못했어요: ' + OND.error;
       else if (OND.state === 'cached') hint.textContent = '모델을 받아 둔 상태예요 (약 398MB). 읽기를 시작하면 이 기기에서 바로 준비해요.';
       else hint.textContent = '한 번만 모델(약 398MB)을 받으면 무료로 AI 목소리를 만들어요. 받지 않아도 기기 목소리로 읽을 수 있어요.';
