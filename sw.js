@@ -1,10 +1,10 @@
 /* SayText service worker — 앱 껍데기만 캐시. 외부 CDN/API는 건드리지 않음. */
-const CACHE = 'saytext-shell-v10';
+const CACHE = 'saytext-shell-v11';
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=19',
-  './app.js?v=19',
+  './styles.css?v=20',
+  './app.js?v=20',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png',

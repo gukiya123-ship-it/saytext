@@ -811,83 +811,37 @@
   };
 
   /* 워커 본문: 페이지와 같은 스레드를 막지 않도록 별도 워커에서 모델을 돌린다.
+     모델 파일 내려받기·캐시는 페이지가 하고(워커에는 Cache Storage가 없다), 워커는 계산만 한다.
      (템플릿 문자열 대신 함수 본문을 그대로 직렬화해 이스케이프 문제를 없앤다) */
   function stWorkerMain() {
     'use strict';
     var C = self.__ST_CFG || {};
     var BASE = C.base;
-    var CACHE = C.cache;
     var ORT_VER = C.ort;
-    var FILES = C.files || [];
-    var TOTAL = C.total || 1;
     var LANGS = C.langs || ['en', 'ko'];
     var ort = null, cfg = null, indexer = null, sessions = {}, styles = {}, backend = '', chain = Promise.resolve();
 
     function post(m, t) { self.postMessage(m, t || []); }
     function mask(n) { var a = new Float32Array(n); a.fill(1); return a; }
 
-    async function getBytes(url, base, span) {
-      var cache = null;
-      try { cache = await caches.open(CACHE); } catch (e) { cache = null; }
-      if (cache) {
-        var hit = null;
-        try { hit = await cache.match(url); } catch (e) { hit = null; }
-        if (hit) {
-          post({ type: 'progress', phase: 'download', pct: Math.round(base + span) });
-          return new Uint8Array(await hit.arrayBuffer());
-        }
-      }
-      var res = await fetch(url);
-      if (!res.ok) throw new Error('모델 내려받기 실패 (HTTP ' + res.status + ')');
-      var total = Number(res.headers.get('content-length') || 0);
-      var reader = res.body.getReader();
-      var chunks = [], got = 0;
-      while (true) {
-        var r = await reader.read();
-        if (r.done) break;
-        chunks.push(r.value);
-        got += r.value.length;
-        if (total) post({ type: 'progress', phase: 'download', pct: Math.round(base + (got / total) * span) });
-      }
-      var blob = new Blob(chunks, { type: 'application/octet-stream' });
-      chunks = null;
-      if (cache) { try { await cache.put(url, new Response(blob)); } catch (e) {} }
-      return new Uint8Array(await blob.arrayBuffer());
-    }
-
-    async function ensure(gpu) {
-      if (sessions.vector_estimator) return;
+    async function init(gpu) {
       if (!ort) {
         importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/ort.webgpu.min.js');
         ort = self.ort;
         ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/';
         ort.env.wasm.numThreads = 1;
       }
+      if (gpu) {
+        if (!(self.navigator && self.navigator.gpu)) throw new Error('이 브라우저에는 WebGPU가 없어요');
+      }
       cfg = await (await fetch(BASE + '/onnx/tts.json')).json();
       indexer = await (await fetch(BASE + '/onnx/unicode_indexer.json')).json();
-      var eps = (gpu && self.navigator && self.navigator.gpu) ? ['webgpu', 'wasm'] : ['wasm'];
-      var lastErr = null;
-      for (var e = 0; e < eps.length; e++) {
-        try {
-          var made = {}, acc = 0;
-          for (var i = 0; i < FILES.length; i++) {
-            var f = FILES[i];
-            var bytes = await getBytes(BASE + '/onnx/' + f.file, (acc / TOTAL) * 90, (f.bytes / TOTAL) * 90);
-            made[f.key] = await ort.InferenceSession.create(bytes, { executionProviders: [eps[e]] });
-            bytes = null;
-            acc += f.bytes;
-            post({ type: 'progress', phase: 'init', pct: Math.round(90 + ((i + 1) / FILES.length) * 10) });
-          }
-          sessions = made;
-          backend = eps[e];
-          post({ type: 'progress', phase: 'init', pct: 100 });
-          return;
-        } catch (err) {
-          lastErr = err;
-          sessions = {};
-        }
-      }
-      throw lastErr || new Error('모델을 열지 못했어요');
+      backend = gpu ? 'webgpu' : 'wasm';
+      sessions = {};
+    }
+
+    async function addModel(key, bytes, ep) {
+      sessions[key] = await ort.InferenceSession.create(new Uint8Array(bytes), { executionProviders: [ep] });
     }
 
     async function loadStyle(voice) {
@@ -981,7 +935,7 @@
 
     async function speak(id, text, lang, voice, steps) {
       try {
-        if (!sessions.vector_estimator) await ensure(false);
+        if (!sessions.vector_estimator) throw new Error('모델이 아직 준비되지 않았어요');
         var style = await loadStyle(voice);
         var maxLen = (lang === 'ko' || lang === 'ja') ? 120 : 300;
         var pieces = chunkText(text, maxLen);
@@ -1008,10 +962,17 @@
 
     self.onmessage = function (ev) {
       var m = ev.data || {};
-      if (m.type === 'load') {
+      if (m.type === 'init') {
         chain = chain.then(function () {
-          return ensure(!!m.gpu).then(
+          return init(!!m.gpu).then(
             function () { post({ type: 'ready', id: m.id, backend: backend }); },
+            function (e) { post({ type: 'error', id: m.id, message: (e && e.message) || String(e) }); }
+          );
+        });
+      } else if (m.type === 'model') {
+        chain = chain.then(function () {
+          return addModel(m.key, m.bytes, m.ep).then(
+            function () { post({ type: 'ready', id: m.id, key: m.key }); },
             function (e) { post({ type: 'error', id: m.id, message: (e && e.message) || String(e) }); }
           );
         });
@@ -1062,14 +1023,88 @@
     OND.worker = w;
     return w;
   }
-  function ondCall(type, payload) {
+  function ondCall(type, payload, transfer) {
     const w = ondWorkerInit();
     const id = 'r' + (++OND.seq);
     return new Promise((resolve, reject) => {
       OND.waiters.set(id, { resolve, reject });
-      try { w.postMessage(Object.assign({ type: type, id: id }, payload || {})); }
+      try { w.postMessage(Object.assign({ type: type, id: id }, payload || {}), transfer || []); }
       catch (e) { OND.waiters.delete(id); reject(e); }
     });
+  }
+  function ondResetWorker() {
+    if (OND.worker) { try { OND.worker.terminate(); } catch (e) {} }
+    OND.worker = null;
+    OND.waiters.forEach((w2) => w2.reject(new Error('다시 준비해요')));
+    OND.waiters.clear();
+  }
+  /* 모델 파일: 받으면서 Cache Storage에 저장한다(다음부터는 꺼내 쓰기만). */
+  async function stDownload(url, onPct) {
+    let cache = null;
+    try { cache = await caches.open(ST_CACHE); } catch (e) { cache = null; }
+    if (cache) {
+      let hit = null;
+      try { hit = await cache.match(url); } catch (e) { hit = null; }
+      if (hit) {
+        if (onPct) onPct(1);
+        return new Uint8Array(await hit.arrayBuffer());
+      }
+    }
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('모델 내려받기 실패 (HTTP ' + res.status + ')');
+    const total = Number(res.headers.get('content-length') || 0);
+    const reader = res.body.getReader();
+    const chunks = [];
+    let got = 0;
+    while (true) {
+      const r = await reader.read();
+      if (r.done) break;
+      chunks.push(r.value);
+      got += r.value.length;
+      if (total && onPct) onPct(got / total);
+    }
+    const blob = new Blob(chunks, { type: 'application/octet-stream' });
+    chunks.length = 0;
+    if (cache) { try { await cache.put(url, new Response(blob)); } catch (e) {} }
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  async function ondLoadAll() {
+    const wantGpu = !!(S.ondGpu && navigator.gpu);
+    const eps = wantGpu ? ['webgpu', 'wasm'] : ['wasm'];
+    let lastErr = null;
+    for (const ep of eps) {
+      try {
+        ondResetWorker();
+        await ondCall('init', { gpu: ep === 'webgpu' });
+        let acc = 0;
+        for (const f of ST_FILES) {
+          const base = acc;
+          OND.phase = '모델 받는 중';
+          OND.pct = Math.min(99, Math.round((base / ST_TOTAL) * 100));
+          if (OND.state === 'loading') renderOndStatus();
+          const bytes = await stDownload(ST_REPO + '/onnx/' + f.file, (p) => {
+            OND.pct = Math.min(99, Math.round(((base + p * f.bytes) / ST_TOTAL) * 100));
+            if (OND.state === 'loading') renderOndStatus();
+            setOndStatus('모델 ' + OND.pct + '%');
+            updatePlayUI();
+          });
+          OND.phase = '모델 준비';
+          OND.pct = Math.min(99, Math.round(((base + f.bytes) / ST_TOTAL) * 100));
+          if (OND.state === 'loading') renderOndStatus();
+          setOndStatus('모델 준비 중');
+          updatePlayUI();
+          const buf = bytes.buffer;
+          await ondCall('model', { key: f.key, bytes: buf, ep: ep }, [buf]);
+          acc += f.bytes;
+        }
+        OND.pct = 100;
+        OND.backend = ep;
+        return true;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('모델을 열지 못했어요');
   }
   async function ondModelsCached() {
     try {
@@ -1119,13 +1154,14 @@
     OND.phase = '모델 받는 중';
     OND.error = '';
     renderOndStatus();
-    OND.loading = ondCall('load', { gpu: !!S.ondGpu }).then(() => {
+    OND.loading = ondLoadAll().then(() => {
       OND.ready = true;
       OND.state = 'ready';
       OND.pct = 100;
       OND.loading = null;
       renderOndStatus();
       updatePlayUI();
+      ondModelsCached().then((ok) => { OND.cachedOk = ok; renderOndStatus(); });
       return true;
     }).catch((e) => {
       OND.state = 'error';
@@ -1145,7 +1181,7 @@
     if (txt && loading) txt.textContent = OND.phase + ' ' + OND.pct + '%';
     if (hint) {
       if (loading) hint.textContent = '처음 한 번만 받아요 (약 398MB). 받아 둔 모델은 이 기기에 남아 다음에는 바로 읽어요.';
-      else if (OND.state === 'ready') hint.textContent = '이 기기에서만 계산해요. 인터넷·크레딧 없이 44.1kHz 음성으로 읽어요.' + (OND.backend ? ' · ' + (OND.backend === 'webgpu' ? 'GPU' : 'CPU') : '');
+      else if (OND.state === 'ready') hint.textContent = '이 기기에서만 계산해요. 인터넷·크레딧 없이 44.1kHz 음성으로 읽어요.' + (OND.backend ? ' · ' + (OND.backend === 'webgpu' ? 'GPU' : 'CPU') : '') + (OND.cachedOk === false ? ' (저장 공간이 부족해 모델을 기기에 남기지 못했어요.)' : '');
       else if (OND.state === 'error') hint.textContent = '모델을 열지 못했어요: ' + OND.error;
       else if (OND.state === 'cached') hint.textContent = '모델을 받아 둔 상태예요 (약 398MB). 읽기를 시작하면 이 기기에서 바로 준비해요.';
       else hint.textContent = '한 번만 모델(약 398MB)을 받으면 무료로 AI 목소리를 만들어요. 받지 않아도 기기 목소리로 읽을 수 있어요.';
