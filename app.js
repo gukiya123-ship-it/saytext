@@ -282,7 +282,8 @@
         let j = i + 1;
         while (j < chars.length && CLOSERS.indexOf(chars[j]) >= 0) { buf += chars[j]; i = j; j++; }
         const nn = chars[i + 1];
-        if (nn === undefined || /\s/.test(nn)) { push(buf); buf = ''; }
+        const cjkEnd = '。！？'.indexOf(c) >= 0;
+        if (cjkEnd || nn === undefined || /\s/.test(nn)) { push(buf); buf = ''; }
       }
     }
     push(buf);
