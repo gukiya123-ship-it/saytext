@@ -813,13 +813,27 @@
         '<div class="li-body"><div class="li-title">' + esc(it.title) + '</div>' +
         '<div class="li-sub">' + fmtDate(it.updatedAt) + ' · ' + esc(typeName(it.type)) + (it.pos ? ' · ' + (it.pos + 1) + '번째 문장' : '') + '</div>' +
         '<div class="li-prog"><i style="width:' + pct + '%"></i></div></div>' +
-        '<div class="li-actions"><button class="li-star ' + (it.fav ? 'on' : '') + '">' + (it.fav ? '★' : '☆') + '</button></div>';
-      div.querySelector('.li-star').addEventListener('click', async (e) => {
+        '<div class="li-actions"><button class="li-star ' + (it.fav ? 'on' : '') + '">' + (it.fav ? '★' : '☆') + '</button><button class="li-star li-del" title="지우기">✕</button></div>';
+      div.querySelector('.li-star:not(.li-del)').addEventListener('click', async (e) => {
         e.stopPropagation();
         it.fav = !it.fav;
         it.updatedAt = Date.now();
         await idbPut('items', it);
         refreshLibrary();
+      });
+      div.querySelector('.li-del').addEventListener('click', (e) => {
+        e.stopPropagation();
+        openSheet('<h3>보관함에서 지우기</h3><p class="hint">' + esc(it.title) + '</p>' +
+          '<div class="row gap" style="margin-top:14px"><button class="btn danger grow" id="liDelOk">지우기</button><button class="btn ghost grow" id="liDelNo">취소</button></div>');
+        $('liDelOk').addEventListener('click', async () => {
+          await idbDel('items', it.id);
+          const last = await idbGet('meta', 'last');
+          if (last && last.doc && last.doc.id === it.id) await idbDel('meta', 'last');
+          closeSheet();
+          refreshLibrary();
+          toast('지웠어요');
+        });
+        $('liDelNo').addEventListener('click', closeSheet);
       });
       div.addEventListener('click', () => openFromItem(it));
       list.appendChild(div);
