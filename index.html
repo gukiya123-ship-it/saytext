@@ -14,7 +14,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./styles.css?v=11">
+<link rel="stylesheet" href="./styles.css?v=12">
 </head>
 <body>
 
@@ -39,8 +39,25 @@
     <div class="mode-switch">
       <button class="ms-btn active" data-mode="edit" id="modeEdit">입력</button>
       <button class="ms-btn" data-mode="read" id="modeRead">읽기</button>
+    </div>
+
+    <div class="quick-bar">
+      <button class="chip" id="btnFilePicker" title="보관함 파일 목록에서 고르기">📂 파일 목록</button>
+      <button class="chip active" id="btnEngineChip" title="읽기 목소리 바꾸기">🔊 사람 목소리</button>
       <span class="spacer"></span>
       <button class="chip" id="btnLangBadge" title="감지 언어">자동 감지</button>
+    </div>
+
+    <!-- 가로 모드 전용 한 줄 컨트롤 바 -->
+    <div class="land-bar" id="landBar">
+      <button class="lb-play" id="lbPlay" title="재생/일시정지"><span id="lbPlayIco">▶</span><b id="lbPlayTxt">재생</b></button>
+      <div class="lb-nav">
+        <button class="lb-btn" id="lbPrev" title="이전 문장">⏮</button>
+        <button class="lb-btn" id="lbNext" title="다음 문장">⏭</button>
+      </div>
+      <select class="lb-select lb-voice" id="lbVoice" aria-label="목소리 선택"></select>
+      <select class="lb-select lb-rate" id="lbRate" aria-label="배속 선택"></select>
+      <span class="lb-count" id="lbCount">0 / 0 문장</span>
     </div>
 
     <!-- 입력 모드 -->
@@ -100,10 +117,10 @@
       <h3>문서 가져오기</h3>
       <p class="hint">PDF · Word(DOCX) · EPUB · TXT · MD</p>
       <label class="drop-zone" id="dropDoc">
-        <input type="file" id="fileDoc" accept=".pdf,.docx,.epub,.txt,.md,.markdown,text/plain,application/pdf" hidden>
+        <input type="file" id="fileDoc" accept=".pdf,.docx,.epub,.txt,.md,.markdown,text/plain,application/pdf" multiple hidden>
         <span class="dz-icon">📄</span>
         <strong>파일 선택</strong>
-        <span class="dz-sub">탭해서 문서를 고르세요</span>
+        <span class="dz-sub">한 번에 여러 파일 선택 가능 · 끌어다 놓아도 돼요</span>
       </label>
       <div id="docProgress" class="progress-box" hidden>
         <div class="bar"><i></i></div>
@@ -215,7 +232,25 @@
   <!-- ───────────────── 설정 ───────────────── -->
   <section class="view" id="view-set" hidden>
     <div class="card">
-      <h3>목소리</h3>
+      <h3>읽기 목소리</h3>
+      <div class="seg" id="engineSeg">
+        <button class="seg-btn active" data-engine="ai">사람 목소리 (AI)</button>
+        <button class="seg-btn" data-engine="device">기기 목소리 (무료)</button>
+      </div>
+      <label class="field-col" id="engineModelRow">
+        <span class="field-label">사람 목소리 모델</span>
+        <select id="setReadModel" class="select wide"></select>
+      </label>
+      <label class="field-col" id="engineVoiceRow">
+        <span class="field-label">목소리</span>
+        <select id="setReadVoice" class="select wide"></select>
+      </label>
+      <p class="hint" id="engineHint"></p>
+      <button class="btn ghost sm" id="btnPreviewAi">이 목소리로 들어보기</button>
+    </div>
+
+    <div class="card">
+      <h3>읽기 설정</h3>
       <label class="field">
         <span>속도 <b id="rateVal">1.0x</b></span>
         <input type="range" id="rateRange" min="0.5" max="2.5" step="0.05" value="1">
@@ -225,7 +260,7 @@
         <input type="range" id="pitchRange" min="0" max="2" step="0.05" value="1">
       </label>
       <div class="field-col">
-        <span class="field-label">언어별 목소리</span>
+        <span class="field-label">언어별 기기 목소리</span>
         <div id="voiceRows" class="voice-rows"></div>
       </div>
       <button class="btn ghost sm" id="btnTestVoice">이 목소리로 들어보기</button>
@@ -264,8 +299,8 @@
     </div>
 
     <div class="card">
-      <h3>고음질 음성 (MP3 저장)</h3>
-      <p class="hint">기기 목소리와 별개로, 서버 음성으로 파일을 만들어 저장해요.</p>
+      <h3>오디오 파일 저장 (MP3 · WAV)</h3>
+      <p class="hint">읽기와 별개로, 서버 음성으로 파일을 만들어 저장해요.</p>
       <label class="field-col">
         <span class="field-label">모델</span>
         <select id="setTtsModel" class="select">
@@ -323,7 +358,11 @@
   <button class="p-btn" id="pNext" title="다음 문장">⏭</button>
   <div class="p-info">
     <div class="p-title" id="pTitle">—</div>
-    <div class="p-sub"><span id="pCount">0 / 0</span><span class="p-rate" id="pRate">1.0x</span></div>
+    <div class="p-sub">
+      <button class="p-pill p-engine" id="pEngine" title="읽기 목소리 바꾸기">사람</button>
+      <span id="pCount">0 / 0</span>
+      <button class="p-pill p-rate" id="pRate" title="속도 바꾸기">1.0x</button>
+    </div>
   </div>
   <button class="p-btn" id="pSleep" title="취침 타이머">⏱</button>
 </div>
@@ -359,6 +398,6 @@ window.addEventListener('error', function (e) {
   d.textContent = '오류: ' + (e.message || '') + ' @' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || '');
 });
 </script>
-<script src="./app.js?v=11"></script>
+<script src="./app.js?v=12"></script>
 </body>
 </html>

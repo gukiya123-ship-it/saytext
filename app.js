@@ -38,16 +38,38 @@
   /* ───────────── settings ───────────── */
   const SET_KEY = 'saytext.settings.v1';
   const DEFAULT_TTS = {
-    model: 'tts-1',
+    model: 'tts-1-hd',
     voice: 'nova',
     base: 'https://api.cheaperinference.com/v1/audio/speech',
     key: 'ci_live_5454f4587719a4fc786ed9b45c78b6e7ba2e8bb5c97f489b',
     relays: [
-      'https://freeproxy.dev/p?url={url}',
       'https://www.corsproxy.net/?u={url}',
-      'https://api.cors.lol/?url={url}'
+      'https://api.cors.lol/?url={url}',
+      'https://freeproxy.dev/p?url={url}'
     ]
   };
+  /* 읽기용 사람 목소리 모델/목소리 (오디오 저장 설정과 별개) */
+  const AI_MODELS = [
+    { id: 'gemini-3.8-flash-tts', name: 'Gemini 3.8 Flash TTS · 가장 자연스러움' },
+    { id: 'tts-1-hd', name: 'OpenAI tts-1-hd · 고음질' },
+    { id: 'tts-1', name: 'OpenAI tts-1 · 빠름' }
+  ];
+  const AI_VOICES = {
+    'gemini-3.8-flash-tts': [
+      ['Kore', 'Kore · 여성, 한국어 추천'],
+      ['Puck', 'Puck · 남성, 밝은 톤'],
+      ['Charon', 'Charon · 남성, 차분한 톤'],
+      ['Aoede', 'Aoede · 여성, 부드러운 톤'],
+      ['Leda', 'Leda · 여성, 젊은 톤'],
+      ['Zephyr', 'Zephyr · 여성, 또렷한 톤'],
+      ['Fenrir', 'Fenrir · 남성, 낮은 톤'],
+      ['Orus', 'Orus · 남성, 안정적인 톤']
+    ],
+    'tts-1-hd': [['nova', 'nova · 여성'], ['shimmer', 'shimmer · 여성'], ['alloy', 'alloy · 중성'], ['onyx', 'onyx · 남성'], ['echo', 'echo · 남성'], ['fable', 'fable · 중성']],
+    'tts-1': [['nova', 'nova · 여성'], ['shimmer', 'shimmer · 여성'], ['alloy', 'alloy · 중성'], ['onyx', 'onyx · 남성'], ['echo', 'echo · 남성'], ['fable', 'fable · 중성']]
+  };
+  const DEFAULT_READ_MODEL = 'gemini-3.8-flash-tts';
+  const DEFAULT_READ_VOICE = { 'gemini-3.8-flash-tts': 'Kore', 'tts-1-hd': 'nova', 'tts-1': 'nova' };
   const DEFAULTS = {
     theme: 'auto',
     rate: 1,
@@ -57,6 +79,9 @@
     autoScroll: true,
     wordHL: true,
     fontSize: 18,
+    engine: 'ai',
+    readModel: DEFAULT_READ_MODEL,
+    readVoice: DEFAULT_READ_VOICE[DEFAULT_READ_MODEL],
     tts: DEFAULT_TTS,
     phrases: [
       '안녕하세요, 잘 부탁드립니다.',
@@ -66,12 +91,24 @@
     ]
   };
   let S = loadSettings();
+  /* 중계 서버는 실제로 응답하는 곳을 먼저 시도한다 (corsproxy.net 우선) */
+  function normalizeRelays(list) {
+    const arr = (Array.isArray(list) ? list : []).map((u) => String(u || '').trim()).filter(Boolean);
+    const first = arr.find((u) => /corsproxy\.net/.test(u));
+    if (!first) return DEFAULT_TTS.relays.slice();
+    return [first].concat(arr.filter((u) => u !== first));
+  }
+  function defaultReadVoiceFor(model) { return DEFAULT_READ_VOICE[model] || 'nova'; }
   function loadSettings() {
     let raw = null;
     try { raw = JSON.parse(localStorage.getItem(SET_KEY) || 'null'); } catch (e) { raw = null; }
     const s = Object.assign({}, DEFAULTS, raw || {});
     s.tts = Object.assign({}, DEFAULT_TTS, (raw && raw.tts) || {});
-    if (!Array.isArray(s.tts.relays) || !s.tts.relays.length) s.tts.relays = DEFAULT_TTS.relays.slice();
+    s.tts.relays = normalizeRelays(s.tts.relays);
+    if (s.engine !== 'device' && s.engine !== 'ai') s.engine = 'ai';
+    if (!AI_VOICES[s.readModel]) s.readModel = DEFAULT_READ_MODEL;
+    const allowed = (AI_VOICES[s.readModel] || []).map((v) => v[0]);
+    if (allowed.indexOf(s.readVoice) < 0) s.readVoice = defaultReadVoiceFor(s.readModel);
     return s;
   }
   function saveSettings() {
@@ -205,6 +242,8 @@
       if (badge && !badge.dataset.locked) badge.textContent = '음성 ' + allVoices.length + '개 준비됨';
     }
   }
+  function readModel() { return S.readModel || DEFAULT_READ_MODEL; }
+  function readVoice() { return S.readVoice || defaultReadVoiceFor(readModel()); }
   function pickVoice(lang) {
     const want = S.voices[lang];
     if (want) {
@@ -334,6 +373,15 @@
 
   function openDoc(doc, opts) {
     opts = opts || {};
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+    stopAiAudio();
+    speakId++;
+    stopWordPacing();
+    R.playing = false;
+    R.paused = false;
+    AI.down = false;
+    AI.error = '';
+    AI.status = '';
     switchView('read');
     const cleanParas = (doc.paras || []).map((p) => (typeof p === 'string' ? { text: p } : { text: p.text, isHeading: !!p.isHeading }));
     R.doc = {
@@ -513,10 +561,191 @@
   /* ───────────── playback ───────────── */
   function speechOK() { return 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window; }
 
+  /* 사람 목소리 엔진 (서버 TTS를 문장별로 받아 <audio>로 이어 읽기) */
+  const AI_PREFETCH = 2;
+  const AI_CACHE_MAX = 10;
+  const AI = {
+    audio: null,
+    cache: new Map(),
+    down: false,
+    status: '',
+    route: '',
+    error: '',
+    phraseAudio: null
+  };
+
+  function aiKey(i) {
+    const seg = R.segs[i];
+    if (!seg) return '';
+    return readModel() + '|' + readVoice() + '|' + seg.text;
+  }
+  function detachAudio(el) {
+    if (!el) return;
+    el.onended = null; el.onerror = null; el.ontimeupdate = null; el.onplay = null; el.onpause = null;
+  }
+  function stopAiAudio() {
+    const el = AI.audio;
+    AI.audio = null;
+    AI.status = '';
+    if (!el) return;
+    detachAudio(el);
+    try { el.pause(); } catch (e) {}
+  }
+  function trimAiCache(preserveKey) {
+    if (AI.cache.size <= AI_CACHE_MAX) return;
+    const curText = R.segs[R.idx] ? R.segs[R.idx].text : '';
+    const nextText = R.segs[R.idx + 1] ? R.segs[R.idx + 1].text : '';
+    AI.cache.forEach((ent, key) => {
+      if (AI.cache.size <= AI_CACHE_MAX) return;
+      if (key === preserveKey) return;
+      if (ent && (ent.el === AI.audio || ent.text === curText || ent.text === nextText)) return;
+      if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} }
+      AI.cache.delete(key);
+    });
+  }
+  function aiEntry(i) {
+    const key = aiKey(i);
+    if (!key) return { url: '', el: null, promise: null, failed: true, text: '' };
+    let ent = AI.cache.get(key);
+    if (ent) return ent;
+    const seg = R.segs[i];
+    const model = readModel();
+    const voice = readVoice();
+    ent = { url: '', el: null, promise: null, failed: false, text: seg.text };
+    ent.promise = (async () => {
+      const blob = await serverTts(seg.text, (route) => { AI.route = route; }, model, voice);
+      const isWav = /gemini|wav/i.test(model) || /wav/i.test(blob.type || '');
+      const typed = new Blob([await blob.arrayBuffer()], { type: isWav ? 'audio/wav' : 'audio/mpeg' });
+      const url = URL.createObjectURL(typed);
+      const el = document.createElement('audio');
+      el.preload = 'auto';
+      el.src = url;
+      el.load();
+      ent.url = url;
+      ent.el = el;
+      return ent;
+    })();
+    ent.promise.catch((e) => {
+      ent.failed = true;
+      AI.error = (e && e.message) || '음성 생성 실패';
+    });
+    AI.cache.set(key, ent);
+    trimAiCache(key);
+    return ent;
+  }
+  function prefetchAi(from, count) {
+    if (S.engine !== 'ai' || AI.down) return;
+    for (let k = 1; k <= (count || AI_PREFETCH); k++) {
+      const j = from + k;
+      if (j >= R.segs.length) break;
+      aiEntry(j);
+    }
+    trimAiCache(aiKey(from));
+  }
+  function setAiStatus(text) {
+    AI.status = text || '';
+    const pEng = $('pEngine');
+    if (pEng) pEng.textContent = S.engine !== 'ai' ? '기기' : (AI.down ? '기기 전환' : (AI.status || '사람'));
+  }
+  function startAiAudio(ent, i, my) {
+    const el = ent && ent.el;
+    if (!el) { aiFallback(i); return; }
+    stopAiAudio();
+    AI.audio = el;
+    AI.status = '';
+    try { el.currentTime = 0; } catch (e) {}
+    el.playbackRate = clamp(S.rate, 0.25, 4);
+    el.onended = () => {
+      if (my !== speakId) return;
+      if (R.paused) return;
+      advanceAi(i, my);
+    };
+    el.onerror = () => {
+      if (my !== speakId) return;
+      aiFallback(i, '음성을 재생하지 못해 기기 목소리로 읽어요');
+    };
+    el.ontimeupdate = () => {
+      if (my !== speakId) return;
+      const segEl = R.segEls[i];
+      const d = el.duration;
+      if (!segEl || !S.wordHL || !d || !isFinite(d)) return;
+      const p = clamp(el.currentTime / d, 0, 1);
+      markWordEl(segEl, Math.floor(p * (R.segs[i].text || '').length));
+    };
+    el.onplay = () => {
+      if (my !== speakId) return;
+      R.playing = true; R.paused = false;
+      setAiStatus('');
+      updatePlayUI();
+    };
+    el.onpause = () => {
+      if (my !== speakId) return;
+      if (el.ended) return;
+      R.paused = true;
+      updatePlayUI();
+    };
+    const pr = el.play();
+    if (pr && pr.catch) pr.catch(() => { if (my === speakId) aiFallback(i, '소리를 켜 주세요'); });
+    prefetchAi(i, AI_PREFETCH);
+    updatePlayUI();
+    saveDocPos();
+  }
+  function advanceAi(i, my) {
+    if (my !== speakId) return;
+    const n = i + 1;
+    if (n >= R.segs.length) { stopPlayback(true); return; }
+    R.idx = n;
+    ensureRendered(n);
+    highlight(n, -1);
+    const ent = aiEntry(n);
+    if (ent.url && ent.el) startAiAudio(ent, n, my);
+    else speakAiAt(n);
+  }
+  function aiFallback(i, msg) {
+    AI.down = true;
+    stopAiAudio();
+    toast(msg || '사람 목소리를 불러오지 못해 기기 목소리로 읽어요', 3200);
+    setAiStatus('');
+    updatePlayUI();
+    if (speechOK()) speakDeviceAt(i);
+    else { R.playing = false; updatePlayUI(); }
+  }
+  async function speakAiAt(i) {
+    if (!R.doc || !R.segs.length) return;
+    if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
+    if (!String(S.tts.key || '').trim()) {
+      AI.down = true;
+      toast('서버 음성 키가 없어 기기 목소리로 읽어요');
+      speakDeviceAt(i);
+      return;
+    }
+    const my = ++speakId;
+    R.idx = i;
+    ensureRendered(i);
+    highlight(i, -1);
+    R.playing = true;
+    R.paused = false;
+    stopAiAudio();
+    setAiStatus('준비 중…');
+    updatePlayUI();
+    const ent = aiEntry(i);
+    if (!ent.url) {
+      try { await ent.promise; } catch (e) {}
+    }
+    if (my !== speakId) return;
+    if (!ent.url || !ent.el) { aiFallback(i); return; }
+    startAiAudio(ent, i, my);
+  }
   function speakAt(i) {
+    if (S.engine === 'ai' && !AI.down) return speakAiAt(i);
+    return speakDeviceAt(i);
+  }
+
+  function speakDeviceAt(i) {
     if (!R.doc || !R.segs.length) return;
     if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
     if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
+    stopAiAudio();
     R.idx = i;
     ensureRendered(i);
     highlight(i, -1);
@@ -571,18 +800,34 @@
   }
   function togglePlay() {
     if (!R.doc) { startReadFromInput(); return; }
-    if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
+    const ai = S.engine === 'ai' && !AI.down;
+    if (!ai && !speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
     if (R.playing && R.paused) {
       R.paused = false;
-      speakAt(R.idx);
+      if (AI.audio) {
+        const pr = AI.audio.play();
+        if (pr && pr.catch) pr.catch(() => { if (S.engine === 'ai') speakAiAt(R.idx); else speakDeviceAt(R.idx); });
+        updatePlayUI();
+      } else if (S.engine === 'ai' && !AI.down) {
+        speakAiAt(R.idx);
+      } else {
+        speakDeviceAt(R.idx);
+      }
       return;
     }
     if (R.playing) {
+      if (AI.audio) {
+        try { AI.audio.pause(); } catch (e) {}
+        R.paused = true;
+        updatePlayUI();
+        saveDocPos();
+        return;
+      }
       speakId++;
       stopWordPacing();
       try { window.speechSynthesis.cancel(); } catch (e) {}
+      setAiStatus('');
       R.paused = true;
-      R.playing = true;
       updatePlayUI();
       return;
     }
@@ -592,6 +837,8 @@
     speakId++;
     stopWordPacing();
     try { window.speechSynthesis.cancel(); } catch (e) {}
+    stopAiAudio();
+    if (AI.phraseAudio) { detachAudio(AI.phraseAudio); try { AI.phraseAudio.pause(); } catch (e) {} AI.phraseAudio = null; }
     R.playing = false;
     R.paused = false;
     R.utt = null;
@@ -611,6 +858,13 @@
     title.textContent = R.doc ? R.doc.title : '—';
     $('pCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length : '0 / 0';
     $('pRate').textContent = Number(S.rate).toFixed(2).replace(/0$/, '') + 'x';
+    const pEng = $('pEngine');
+    if (pEng) pEng.textContent = S.engine !== 'ai' ? '기기' : (AI.down ? '기기 전환' : (AI.status || '사람'));
+    if ($('lbCount')) $('lbCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length + ' 문장' : '0 / 0 문장';
+    if ($('lbPlayIco')) {
+      $('lbPlayIco').textContent = R.playing ? (R.paused ? '▶' : '❚❚') : '▶';
+      $('lbPlayTxt').textContent = R.playing && !R.paused ? '일시정지' : '재생';
+    }
     const badge = $('brandSub');
     if (badge) {
       badge.dataset.locked = R.doc ? '1' : '';
@@ -664,11 +918,13 @@
     read.classList.toggle('active', mode === 'read');
     $('composer').hidden = mode !== 'edit';
     $('readingPane').hidden = mode !== 'read';
+    document.body.classList.toggle('is-reading', mode === 'read' && !!R.doc);
     if (mode === 'read' && !R.doc) { setMode('edit'); }
   }
   function switchView(name) {
     qsa('.view').forEach((v) => { v.hidden = v.id !== 'view-' + name; });
     qsa('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === name));
+    document.body.classList.toggle('view-read', name === 'read');
     window.scrollTo({ top: 0 });
     if (name === 'lib') refreshLibrary();
     if (name === 'import') refreshRecent();
@@ -704,17 +960,150 @@
       list.appendChild(row);
     });
   }
-  function speakPhrase(text) {
+  async function speakPhrase(text) {
+    const t = String(text || '').trim();
+    if (!t) return;
+    if (R.playing || AI.audio) stopPlayback(false);
+    if (S.engine === 'ai' && !AI.down && String(S.tts.key || '').trim()) {
+      try {
+        const model = readModel();
+        const blob = await serverTts(t, (r) => { AI.route = r; }, model, readVoice());
+        const isWav = /gemini|wav/i.test(model) || /wav/i.test(blob.type || '');
+        const url = URL.createObjectURL(new Blob([await blob.arrayBuffer()], { type: isWav ? 'audio/wav' : 'audio/mpeg' }));
+        if (AI.phraseAudio) { detachAudio(AI.phraseAudio); try { AI.phraseAudio.pause(); } catch (e) {} }
+        const el = new Audio(url);
+        el.playbackRate = clamp(S.rate, 0.25, 4);
+        el.onended = () => { detachAudio(el); try { URL.revokeObjectURL(url); } catch (e) {} };
+        AI.phraseAudio = el;
+        const pr = el.play();
+        if (pr && pr.catch) await pr.catch(() => {});
+        return;
+      } catch (e) {
+        toast('사람 목소리를 못 받아 기기 목소리로 읽어요');
+      }
+    }
     if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
     speakId++;
     try { window.speechSynthesis.cancel(); } catch (e) {}
-    const lang = detectLang(text);
-    const u = new SpeechSynthesisUtterance(text);
+    const lang = detectLang(t);
+    const u = new SpeechSynthesisUtterance(t);
     const v = pickVoice(lang);
     if (v) { u.voice = v; u.lang = v.lang; } else u.lang = (LANGS[lang] || LANGS.ko).tag;
     u.rate = clamp(S.rate, 0.5, 2.5);
     u.pitch = clamp(S.pitch, 0, 2);
     window.speechSynthesis.speak(u);
+  }
+
+  /* ───────────── 속도 / 엔진 전환 ───────────── */
+  const RATE_STEPS = [0.7, 0.8, 0.9, 1, 1.2, 1.5, 2];
+  function rateLabel() { return Number(S.rate).toFixed(2).replace(/0$/, '') + 'x'; }
+  function renderLandRate() {
+    const sel = $('lbRate');
+    if (!sel) return;
+    const vals = RATE_STEPS.slice();
+    if (vals.indexOf(S.rate) < 0) vals.push(S.rate);
+    vals.sort((a, b) => a - b);
+    sel.innerHTML = vals.map((v) => '<option value="' + v + '">' + Number(v).toFixed(1) + 'x</option>').join('');
+    sel.value = String(S.rate);
+  }
+  function renderLandVoice() {
+    const sel = $('lbVoice');
+    if (!sel) return;
+    const list = AI_VOICES[readModel()] || [];
+    let html = '<option value="device">기기 목소리 (무료)</option>';
+    html += list.map((v) => '<option value="ai:' + esc(v[0]) + '">사람 · ' + esc(v[1].replace(/^[^ ]+ · /, '')) + '</option>').join('');
+    sel.innerHTML = html;
+    sel.value = S.engine === 'device' ? 'device' : 'ai:' + readVoice();
+  }
+  function applyRateToPlayers() {
+    const r = clamp(S.rate, 0.25, 4);
+    if (AI.audio) { try { AI.audio.playbackRate = r; } catch (e) {} }
+    if (AI.phraseAudio) { try { AI.phraseAudio.playbackRate = r; } catch (e) {} }
+  }
+  function setRate(v, silent) {
+    S.rate = Number(v);
+    saveSettings();
+    if ($('rateVal')) $('rateVal').textContent = rateLabel();
+    if ($('rateRange')) $('rateRange').value = String(S.rate);
+    if ($('pRate')) $('pRate').textContent = rateLabel();
+    renderLandRate();
+    if (AI.audio || AI.phraseAudio) applyRateToPlayers();
+    else if (R.playing && !R.paused && !(S.engine === 'ai' && !AI.down)) speakDeviceAt(R.idx);
+    if (!silent) toast('읽기 속도 ' + rateLabel());
+  }
+  function cycleRate() {
+    let idx = 0, best = Infinity;
+    RATE_STEPS.forEach((v, i) => { const d = Math.abs(v - S.rate); if (d < best) { best = d; idx = i; } });
+    setRate(RATE_STEPS[(idx + 1) % RATE_STEPS.length]);
+  }
+  function renderEngineUI() {
+    const ai = S.engine !== 'device';
+    const chip = $('btnEngineChip');
+    if (chip) {
+      chip.textContent = ai ? '🔊 사람 목소리' : '📣 기기 목소리';
+      chip.classList.toggle('active', ai);
+    }
+    qsa('#engineSeg .seg-btn').forEach((b) => b.classList.toggle('active', (b.dataset.engine === 'ai') === ai));
+    if ($('engineModelRow')) $('engineModelRow').hidden = !ai;
+    if ($('engineVoiceRow')) $('engineVoiceRow').hidden = !ai;
+    if ($('engineHint')) {
+      $('engineHint').textContent = ai
+        ? '사람 목소리는 문장마다 서버에서 음성을 만들어 이어 읽어요. 읽는 글이 중계 서버를 거치고 글자 수만큼 크레딧을 써요(짧은 문장 하나 대략 1원 안팎). 연결이 안 되면 자동으로 기기 목소리로 넘어가요.'
+        : '기기 목소리는 인터넷·크레딧 없이 무료로 읽어요. 대신 조금 더 기계적인 소리예요.';
+    }
+    if ($('pEngine')) $('pEngine').textContent = ai ? (AI.status || '사람') : '기기';
+  }
+  function setEngine(eng, silent) {
+    S.engine = eng === 'device' ? 'device' : 'ai';
+    AI.down = false;
+    AI.error = '';
+    saveSettings();
+    renderEngineUI();
+    renderLandVoice();
+    updatePlayUI();
+    if (!silent) toast(S.engine === 'ai' ? '사람 목소리로 읽어요' : '기기 목소리로 읽어요 (무료)');
+    if (R.doc && R.playing) {
+      const at = R.idx;
+      stopPlayback(false);
+      speakAt(at);
+    }
+  }
+  function clearAiCache() {
+    AI.cache.forEach((ent) => { if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
+    AI.cache.clear();
+  }
+  async function previewAiVoice() {
+    const out = $('engineHint');
+    const old = out ? out.textContent : '';
+    if (out) out.textContent = '목소리 준비 중… (' + readModel() + ' / ' + readVoice() + ')';
+    try {
+      const text = '안녕하세요. 이 목소리로 책을 읽어 드릴게요. 오늘은 날씨가 좋네요.';
+      const model = readModel();
+      const blob = await serverTts(text, (r) => { AI.route = r; }, model, readVoice());
+      const isWav = /gemini|wav/i.test(model) || /wav/i.test(blob.type || '');
+      const url = URL.createObjectURL(new Blob([await blob.arrayBuffer()], { type: isWav ? 'audio/wav' : 'audio/mpeg' }));
+      if (AI.phraseAudio) { detachAudio(AI.phraseAudio); try { AI.phraseAudio.pause(); } catch (e) {} }
+      const el = new Audio(url);
+      el.playbackRate = clamp(S.rate, 0.25, 4);
+      el.onended = () => { detachAudio(el); try { URL.revokeObjectURL(url); } catch (e) {} };
+      AI.phraseAudio = el;
+      const pr = el.play();
+      if (pr && pr.catch) await pr.catch(() => {});
+      if (out) out.textContent = old;
+      renderEngineUI();
+    } catch (e) {
+      if (out) out.textContent = '목소리를 받지 못했어요: ' + ((e && e.message) || '오류') + ' — 중계 주소를 바꾸거나 기기 목소리로 들어 보세요.';
+    }
+  }
+  function renderReadModelOptions() {
+    const mSel = $('setReadModel'), vSel = $('setReadVoice');
+    if (mSel) {
+      mSel.innerHTML = AI_MODELS.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === readModel() ? ' selected' : '') + '>' + esc(m.name) + '</option>').join('');
+    }
+    if (vSel) {
+      const list = AI_VOICES[readModel()] || [];
+      vSel.innerHTML = list.map((v) => '<option value="' + esc(v[0]) + '"' + (v[0] === readVoice() ? ' selected' : '') + '>' + esc(v[1]) + '</option>').join('');
+    }
   }
 
   /* ───────────── save / last session ───────────── */
@@ -752,19 +1141,21 @@
       } catch (e) {}
     }, 1200);
   }
+  async function saveDocToLibrary(doc) {
+    const item = {
+      id: doc.id && !String(doc.id).startsWith('doc-') ? doc.id : 'item-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      title: doc.title || '제목 없음', type: doc.type || 'text', source: doc.source || '',
+      paras: doc.paras || [], chapters: doc.chapters || [],
+      createdAt: doc.createdAt || Date.now(), updatedAt: Date.now(), fav: !!doc.fav, pos: doc.pos || 0
+    };
+    await idbPut('items', item);
+    doc.id = item.id;
+    doc.saved = true;
+    return item;
+  }
   async function saveToLibrary(silent) {
     if (!R.doc) return;
-    const item = {
-      id: R.doc.id, title: R.doc.title, type: R.doc.type, source: R.doc.source,
-      paras: R.doc.paras, chapters: R.doc.chapters,
-      createdAt: R.doc.createdAt, updatedAt: Date.now(), fav: !!R.doc.fav, pos: R.idx
-    };
-    if (String(item.id).startsWith('doc-')) {
-      item.id = 'item-' + Date.now();
-      R.doc.id = item.id;
-    }
-    await idbPut('items', item);
-    R.doc.saved = true;
+    await saveDocToLibrary(R.doc);
     $('btnSaveToLib').textContent = R.doc.fav ? '★' : '☆';
     if (!silent) toast('보관함에 저장했어요');
     refreshRecent();
@@ -843,11 +1234,38 @@
       list.appendChild(div);
     });
   }
-  function openFromItem(it) {
+  function openFromItem(it, opts) {
     switchView('read');
     setMode('read');
-    openDoc(it, { pos: it.pos || 0 });
+    openDoc(it, { pos: it.pos || 0, autoplay: !!(opts && opts.autoplay) });
     $('btnSaveToLib').textContent = it.fav ? '★' : '☆';
+  }
+
+  /* 읽기 탭에서 바로 보관함 파일 고르기 */
+  async function openFilePicker() {
+    let items = [];
+    try { items = await idbAll('items'); } catch (e) { items = []; }
+    items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const curId = R.doc ? R.doc.id : '';
+    const rows = items.map((it) => {
+      const cur = it.id === curId;
+      return '<button class="sheet-item pk-row" data-id="' + esc(it.id) + '">' +
+        '<span class="si-ico">' + iconFor(it.type) + '</span>' +
+        '<span class="pk-body"><span class="pk-title">' + esc(it.title) + '</span>' +
+        '<span class="si-sub">' + fmtDate(it.updatedAt) + ' · ' + esc(typeName(it.type)) + (it.pos ? ' · ' + (it.pos + 1) + '번째 문장' : '') + '</span></span>' +
+        '<span class="pk-go">' + (cur ? '읽는 중' : '▶') + '</span></button>';
+    }).join('');
+    openSheet('<h3>파일 목록</h3><p class="hint">고르면 바로 읽어요.</p>' +
+      (items.length ? '<div class="sheet-list pk-list">' + rows + '</div>' : '<p class="hint" style="margin-top:10px">보관함이 비어 있어요. 가져오기에서 문서를 넣어 보세요.</p>') +
+      '<div class="row gap" style="margin-top:12px"><button class="btn ghost grow" id="pkImport">＋ 파일 가져오기</button><button class="btn ghost grow" id="pkClose">닫기</button></div>');
+    $('pkClose').addEventListener('click', closeSheet);
+    $('pkImport').addEventListener('click', () => { closeSheet(); switchView('import'); });
+    qsa('#sheetBody .pk-row').forEach((b) => b.addEventListener('click', () => {
+      const it = items.find((x) => x.id === b.dataset.id);
+      if (!it) return;
+      closeSheet();
+      openFromItem(it, { autoplay: true });
+    }));
   }
 
   /* ───────────── reader toolbar ───────────── */
@@ -891,9 +1309,12 @@
     try { return await fetch(url, Object.assign({}, opts, { signal: ctl.signal })); }
     finally { clearTimeout(t); }
   }
-  async function serverTts(text, onTry) {
+  async function serverTts(text, onTry, modelOverride, voiceOverride) {
     const base = S.tts.base;
-    const payload = { model: S.tts.model, input: text, voice: S.tts.voice, response_format: 'mp3' };
+    const model = modelOverride || S.tts.model;
+    const voice = voiceOverride || S.tts.voice;
+    const payload = { model: model, input: text, voice: voice };
+    if (!/gemini/i.test(model)) payload.response_format = 'mp3';
     const headers = {
       'Content-Type': 'application/json',
       'Authorization': 'Bearer ' + S.tts.key,
@@ -910,6 +1331,11 @@
       try {
         const r = await fetchWithTimeout(a.url, { method: 'POST', headers: headers, body: JSON.stringify(payload) }, 60000);
         if (!r.ok) { lastErr = new Error(a.name + ' HTTP ' + r.status); continue; }
+        const ct = (r.headers.get('content-type') || '').toLowerCase();
+        if (ct.indexOf('json') >= 0 || ct.indexOf('html') >= 0 || ct.indexOf('text/') === 0) {
+          lastErr = new Error(a.name + ' 응답 형식 오류');
+          continue;
+        }
         const blob = await r.blob();
         if (blob.size < 512) { lastErr = new Error(a.name + ' 빈 응답'); continue; }
         return blob;
@@ -1115,8 +1541,9 @@
 
   function progressUI(kind, on, text, pct) {
     if (kind === 'doc') {
+      if (!on && importBatch) return; // 여러 파일 처리 중에는 진행 표시를 유지
       $('docProgress').hidden = !on;
-      if (text) $('docProgressText').textContent = text;
+      if (text) $('docProgressText').textContent = (importBatch && on ? '[' + (importBatch.idx + 1) + '/' + importBatch.total + '] ' : '') + text;
       const bar = qs('#docProgress .bar i');
       if (bar && typeof pct === 'number') bar.style.width = pct + '%';
     } else if (kind === 'ocr') {
@@ -1128,6 +1555,54 @@
       $('urlProgress').hidden = !on;
       if (text) $('urlProgressText').textContent = text;
     }
+  }
+
+  let importBatch = null; // { total, idx, docs }
+
+  async function finishImport(docObj) {
+    const doc = Object.assign({
+      id: 'doc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      title: '제목 없음', type: 'doc', source: '', paras: [], chapters: [], createdAt: Date.now(), fav: false
+    }, docObj);
+    if (importBatch) {
+      importBatch.docs.push(doc);
+      return doc;
+    }
+    openDoc(doc, { autoplay: false });
+    await saveToLibrary(true);
+    return doc;
+  }
+
+  async function importFiles(files) {
+    const arr = Array.prototype.slice.call(files || []).filter(Boolean);
+    if (!arr.length) return;
+    if (arr.length === 1) { importBatch = null; await importFile(arr[0]); return; }
+    importBatch = { total: arr.length, idx: 0, docs: [] };
+    const failed = [];
+    for (let i = 0; i < arr.length; i++) {
+      importBatch.idx = i;
+      progressUI('doc', true, arr[i].name + ' 불러오는 중…', Math.round((i / arr.length) * 100));
+      const before = importBatch.docs.length;
+      try { await importFile(arr[i]); } catch (e) {}
+      if (importBatch.docs.length === before) failed.push(arr[i].name || '?');
+    }
+    progressUI('doc', true, '보관함에 저장하는 중…', 97);
+    const docs = importBatch.docs.slice();
+    importBatch = null;
+    const saved = [];
+    for (const d of docs) {
+      try { saved.push(await saveDocToLibrary(d)); } catch (e) {}
+    }
+    progressUI('doc', false);
+    const bar = qs('#docProgress .bar i');
+    if (bar) bar.style.width = '0';
+    if (!saved.length) {
+      toast('가져오지 못했어요' + (failed.length ? ' (' + failed.join(', ') + ')' : ''), 4000);
+      return;
+    }
+    openDoc(saved[0], { autoplay: false });
+    refreshRecent();
+    toast(saved.length + '개 파일 보관함에 저장 · 첫 파일을 열었어요' + (failed.length ? ' (실패 ' + failed.length + '개)' : ''), 3200);
   }
 
   async function importFile(file) {
@@ -1185,9 +1660,9 @@
       $('docScanNote').hidden = true;
     }
     const pdfName = (file && file.name) || 'PDF 문서';
-    openDoc({ title: pdfName.replace(/\.pdf$/i, ''), type: 'doc', source: pdfName, paras: paras, chapters: chapters }, { autoplay: false });
-    await saveToLibrary(true);
-    toast(pdf.numPages + '쪽 · ' + nf(paras.length) + '문단 준비됐어요');
+    const pdfDoc = await finishImport({ title: pdfName.replace(/\.pdf$/i, ''), type: 'doc', source: pdfName, paras: paras, chapters: chapters });
+    if (!importBatch) toast(pdf.numPages + '쪽 · ' + nf(paras.length) + '문단 준비됐어요');
+    return pdfDoc;
   }
 
   async function ocrPdfPage(page) {
@@ -1213,9 +1688,9 @@
     const paras = textToParas(result.value || '');
     progressUI('doc', false);
     if (!paras.length) { toast('문서에서 글자를 찾지 못했어요'); return; }
-    openDoc({ title: (file.name || 'Word 문서').replace(/\.docx$/i, ''), type: 'doc', source: file.name, paras: paras }, { autoplay: false });
-    await saveToLibrary(true);
-    toast(nf(paras.length) + '문단 준비됐어요');
+    const docxDoc = await finishImport({ title: (file.name || 'Word 문서').replace(/\.docx$/i, ''), type: 'doc', source: file.name, paras: paras });
+    if (!importBatch) toast(nf(paras.length) + '문단 준비됐어요');
+    return docxDoc;
   }
 
   async function importPlain(file) {
@@ -1223,8 +1698,7 @@
     if (/\.(md|markdown)$/i.test(file.name || '')) text = stripMd(text);
     const paras = textToParas(text);
     if (!paras.length) { toast('빈 파일이에요'); return; }
-    openDoc({ title: (file.name || '메모').replace(/\.[^.]+$/, ''), type: 'doc', source: file.name, paras: paras }, { autoplay: false });
-    await saveToLibrary(true);
+    return await finishImport({ title: (file.name || '메모').replace(/\.[^.]+$/, ''), type: 'doc', source: file.name, paras: paras });
   }
   function stripMd(t) {
     let x = String(t || '');
@@ -1289,9 +1763,9 @@
     }
     progressUI('doc', false);
     if (!paras.length) { toast('EPUB에서 글자를 찾지 못했어요'); return; }
-    openDoc({ title: file.name.replace(/\.epub$/i, ''), type: 'doc', source: file.name, paras: paras, chapters: chapters }, { autoplay: false });
-    await saveToLibrary(true);
-    toast(chapters.length + '장 · ' + nf(paras.length) + '문단 준비됐어요');
+    const epubDoc = await finishImport({ title: file.name.replace(/\.epub$/i, ''), type: 'doc', source: file.name, paras: paras, chapters: chapters });
+    if (!importBatch) toast(chapters.length + '장 · ' + nf(paras.length) + '문단 준비됐어요');
+    return epubDoc;
   }
 
   /* ───────────── OCR ───────────── */
@@ -1684,11 +2158,26 @@
       }));
     });
 
-    // import: doc
+    // import: doc (여러 파일 한 번에)
     $('fileDoc').addEventListener('change', (e) => {
-      const f = e.target.files && e.target.files[0];
+      const files = e.target.files ? Array.prototype.slice.call(e.target.files) : [];
       e.target.value = '';
-      if (f) importFile(f);
+      if (files.length) importFiles(files);
+    });
+    const dz = $('dropDoc');
+    ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => {
+      e.preventDefault(); e.stopPropagation(); dz.classList.add('over');
+    }));
+    ['dragleave', 'dragend'].forEach((ev) => dz.addEventListener(ev, (e) => {
+      e.preventDefault(); dz.classList.remove('over');
+    }));
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      dz.classList.remove('over');
+      const files = e.dataTransfer && e.dataTransfer.files ? Array.prototype.slice.call(e.dataTransfer.files) : [];
+      const docs = files.filter((f) => /\.(pdf|docx|epub|txt|md|markdown)$/i.test(f.name || ''));
+      if (!docs.length) { toast('PDF·Word·EPUB·TXT 파일을 끌어다 놓아 주세요'); return; }
+      importFiles(docs);
     });
     $('fileCam').addEventListener('change', (e) => {
       const f = e.target.files;
@@ -1744,12 +2233,14 @@
     $('libFilter').addEventListener('change', refreshLibrary);
 
     // settings
+    // settings: 속도
     $('rateRange').addEventListener('input', (e) => {
       S.rate = Number(e.target.value);
-      $('rateVal').textContent = S.rate.toFixed(2).replace(/0$/, '') + 'x';
-      updatePlayUI();
+      if ($('rateVal')) $('rateVal').textContent = rateLabel();
+      if ($('pRate')) $('pRate').textContent = rateLabel();
+      applyRateToPlayers();
     });
-    $('rateRange').addEventListener('change', () => { saveSettings(); });
+    $('rateRange').addEventListener('change', () => { saveSettings(); toast('읽기 속도 ' + rateLabel()); });
     $('pitchRange').addEventListener('input', (e) => { S.pitch = Number(e.target.value); $('pitchVal').textContent = S.pitch.toFixed(2); });
     $('pitchRange').addEventListener('change', saveSettings);
     $('rateRange').value = S.rate;
@@ -1768,6 +2259,46 @@
     qsa('#sleepRow .chip').forEach((c) => c.addEventListener('click', () => setSleep(Number(c.dataset.min))));
     qsa('#sleepRow .chip').forEach((c) => c.classList.toggle('active', c.dataset.min === '0'));
     $('btnTestVoice').addEventListener('click', () => speakPhrase('안녕하세요. 지금 목소리로 읽고 있어요. Hello, this is a test.'));
+    $('btnPreviewAi').addEventListener('click', previewAiVoice);
+
+    // 읽기 목소리 엔진 · 속도 버튼
+    renderEngineUI();
+    renderReadModelOptions();
+    renderLandVoice();
+    renderLandRate();
+    $('lbPlay').addEventListener('click', togglePlay);
+    $('lbPrev').addEventListener('click', () => jump(-1));
+    $('lbNext').addEventListener('click', () => jump(1));
+    $('lbRate').addEventListener('change', (e) => setRate(Number(e.target.value)));
+    $('lbVoice').addEventListener('change', (e) => {
+      const v = e.target.value;
+      if (v === 'device') setEngine('device');
+      else {
+        const id = v.replace(/^ai:/, '');
+        if (S.readVoice !== id) { S.readVoice = id; saveSettings(); clearAiCache(); }
+        setEngine('ai');
+      }
+      renderLandVoice();
+    });
+    $('btnEngineChip').addEventListener('click', () => setEngine(S.engine === 'ai' ? 'device' : 'ai'));
+    $('pEngine').addEventListener('click', () => setEngine(S.engine === 'ai' ? 'device' : 'ai'));
+    qsa('#engineSeg .seg-btn').forEach((b) => b.addEventListener('click', () => setEngine(b.dataset.engine)));
+    $('pRate').addEventListener('click', cycleRate);
+    $('btnFilePicker').addEventListener('click', openFilePicker);
+    $('setReadModel').addEventListener('change', (e) => {
+      S.readModel = e.target.value;
+      if ((AI_VOICES[S.readModel] || []).map((v) => v[0]).indexOf(S.readVoice) < 0) S.readVoice = defaultReadVoiceFor(S.readModel);
+      saveSettings();
+      renderReadModelOptions();
+      clearAiCache();
+      if (R.playing) { const at = R.idx; stopPlayback(false); speakAt(at); }
+    });
+    $('setReadVoice').addEventListener('change', (e) => {
+      S.readVoice = e.target.value;
+      saveSettings();
+      clearAiCache();
+      if (R.playing) { const at = R.idx; stopPlayback(false); speakAt(at); }
+    });
 
     // tts settings
     $('setTtsModel').value = S.tts.model;
@@ -1848,6 +2379,7 @@
     });
 
     // resume last session
+    document.body.classList.add('view-read');
     restoreLastSession();
 
     const tabParam = (location.search.match(/[?&]tab=(read|import|rec|lib|set)/) || [])[1];
@@ -1860,8 +2392,25 @@
       playing: R.playing,
       paused: R.paused,
       voices: allVoices.length,
+      rate: S.rate,
+      engine: S.engine,
+      readModel: readModel(),
+      readVoice: readVoice(),
+      ai: {
+        down: AI.down,
+        status: AI.status,
+        cache: AI.cache.size,
+        loaded: Array.from(AI.cache.values()).filter((e) => !!e.url).length,
+        route: AI.route,
+        error: AI.error,
+        audio: AI.audio ? { ready: AI.audio.readyState, t: Math.round((AI.audio.currentTime || 0) * 10) / 10, dur: AI.audio.duration, rate: AI.audio.playbackRate, paused: AI.audio.paused, src: !!AI.audio.src } : null
+      },
       segs: R.segs.slice(0, 12).map((s) => s.lang + '|' + s.text.slice(0, 24))
     });
+    window.__saytextLib = async () => {
+      try { return (await idbAll('items')).map((i) => ({ id: i.id, title: i.title, type: i.type, paras: (i.paras || []).length })); }
+      catch (e) { return []; }
+    };
 
     // service worker
     if ('serviceWorker' in navigator) {
@@ -1903,7 +2452,8 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.0.0</dd>' +
+      '<dt>버전</dt><dd>1.1.0</dd>' +
+      '<dt>읽기 목소리</dt><dd>' + (S.engine === 'ai' ? '사람 목소리 (AI)' : '기기 목소리') + '</dd>' +
       '<dt>음성 읽기</dt><dd>' + (hasSynth ? '지원 (' + allVoices.length + '개)' : '미지원') + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
       '<dt>저장 공간</dt><dd>기기 내부(IndexedDB)</dd>' +
