@@ -333,6 +333,7 @@
 
   function openDoc(doc, opts) {
     opts = opts || {};
+    switchView('read');
     const cleanParas = (doc.paras || []).map((p) => (typeof p === 'string' ? { text: p } : { text: p.text, isHeading: !!p.isHeading }));
     R.doc = {
       id: doc.id || 'doc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
@@ -1129,7 +1130,8 @@
     } else {
       $('docScanNote').hidden = true;
     }
-    openDoc({ title: name.replace(/\.pdf$/i, ''), type: 'doc', source: name, paras: paras, chapters: chapters }, { autoplay: false });
+    const pdfName = (file && file.name) || 'PDF 문서';
+    openDoc({ title: pdfName.replace(/\.pdf$/i, ''), type: 'doc', source: pdfName, paras: paras, chapters: chapters }, { autoplay: false });
     await saveToLibrary(true);
     toast(pdf.numPages + '쪽 · ' + nf(paras.length) + '문단 준비됐어요');
   }
@@ -1157,7 +1159,7 @@
     const paras = textToParas(result.value || '');
     progressUI('doc', false);
     if (!paras.length) { toast('문서에서 글자를 찾지 못했어요'); return; }
-    openDoc({ title: file.name.replace(/\.docx$/i, ''), type: 'doc', source: file.name, paras: paras }, { autoplay: false });
+    openDoc({ title: (file.name || 'Word 문서').replace(/\.docx$/i, ''), type: 'doc', source: file.name, paras: paras }, { autoplay: false });
     await saveToLibrary(true);
     toast(nf(paras.length) + '문단 준비됐어요');
   }
