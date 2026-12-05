@@ -1025,7 +1025,7 @@
         bar.style.width = Math.round(((i + 1) / chunks.length) * 100) + '%';
       }
       const merged = mergeBuffers(blobs);
-      const stem = (R.doc.title || 'saytext').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').slice(0, 36).trim();
+      const stem = (R.doc.title || 'saytext').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').slice(0, 36).replace(/[.\s]+$/, '').trim() || 'saytext';
       const needWav = format === 'wav' || srcType.indexOf('wav') >= 0;
       let outBlob, ext;
       if (needWav) {
@@ -1219,11 +1219,24 @@
   }
 
   async function importPlain(file) {
-    const text = await file.text();
+    let text = await file.text();
+    if (/\.(md|markdown)$/i.test(file.name || '')) text = stripMd(text);
     const paras = textToParas(text);
     if (!paras.length) { toast('빈 파일이에요'); return; }
-    openDoc({ title: file.name.replace(/\.[^.]+$/, ''), type: 'doc', source: file.name, paras: paras }, { autoplay: false });
+    openDoc({ title: (file.name || '메모').replace(/\.[^.]+$/, ''), type: 'doc', source: file.name, paras: paras }, { autoplay: false });
     await saveToLibrary(true);
+  }
+  function stripMd(t) {
+    let x = String(t || '');
+    x = x.replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+    x = x.replace(/\[([^\[\]]*)\]\([^)]*\)/g, '$1');
+    x = x.replace(/^\s{0,3}#{1,6}\s*/gm, '');
+    x = x.replace(/^\s*[-*+]\s+/gm, '');
+    x = x.replace(/\*\*([^*]+)\*\*/g, '$1');
+    x = x.replace(/`{1,3}([^`]*)`{1,3}/g, '$1');
+    x = x.replace(/^\s*>\s?/gm, '');
+    x = x.replace(/^\s*\|.*\|\s*$/gm, '');
+    return x;
   }
 
   async function importEpub(file) {
