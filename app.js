@@ -569,17 +569,17 @@
   function togglePlay() {
     if (!R.doc) { startReadFromInput(); return; }
     if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
-    if (R.playing && window.speechSynthesis.paused) {
-      window.speechSynthesis.resume();
+    if (R.playing && R.paused) {
       R.paused = false;
-      startWordPacing(R.segEls[R.idx], speakId);
-      updatePlayUI();
+      speakAt(R.idx);
       return;
     }
     if (R.playing) {
-      window.speechSynthesis.pause();
-      R.paused = true;
+      speakId++;
       stopWordPacing();
+      try { window.speechSynthesis.cancel(); } catch (e) {}
+      R.paused = true;
+      R.playing = true;
       updatePlayUI();
       return;
     }
@@ -964,8 +964,10 @@
     return { data: mono, sampleRate: sr };
   }
 
+  let lastExportScope = 'all';
   function exportAudio(format, scope) {
     if (!R.doc) { toast('읽을 글을 먼저 열어 주세요'); return; }
+    lastExportScope = scope || 'all';
     const allText = R.doc.paras.map((p) => p.text).join('\n');
     let text = allText;
     if (scope === 'sentence') {
@@ -1034,7 +1036,7 @@
         : '음성 만들기에 실패했어요. 설정의 고급 설정에서 API 주소·키·중계를 확인해 주세요. (' + (e && e.message ? e.message : '오류') + ')';
       openSheet('<h3>음성 저장</h3><div class="note warn">' + esc(msg) + '</div><div class="row gap" style="margin-top:12px"><button class="btn grow" id="exRetry">다시 시도</button><button class="btn ghost grow" id="exClose">닫기</button></div>');
       const rt = $('exRetry');
-      if (rt) rt.addEventListener('click', () => { closeSheet(); exportAudio(format, 'all'); });
+      if (rt) rt.addEventListener('click', () => { closeSheet(); exportAudio(format, lastExportScope); });
       const cl = $('exClose');
       if (cl) cl.addEventListener('click', closeSheet);
     }
