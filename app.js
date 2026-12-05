@@ -801,207 +801,227 @@
   }
 
   /* ───────────── 무료 AI (온디바이스 · Supertonic 3) ───────────── */
-  const ST_WORKER_SRC = `
-'use strict';
-var BASE = '${ST_REPO}';
-var CACHE = '${ST_CACHE}';
-var ORT_VER = '${ST_ORT_VER}';
-var FILES = ${JSON.stringify(ST_FILES)};
-var TOTAL = ${ST_TOTAL};
-var LANGS = ['en','ko','ja','ar','bg','cs','da','de','el','es','et','fi','fr','hi','hr','hu','id','it','lt','lv','nl','pl','pt','ro','ru','sk','sl','sv','tr','uk','vi','na'];
-var ort = null, cfg = null, indexer = null, sessions = {}, styles = {}, backend = '', chain = Promise.resolve();
-
-function post(m, t) { self.postMessage(m, t || []); }
-function mask(n) { var a = new Float32Array(n); a.fill(1); return a; }
-
-async function getBytes(url, base, span) {
-  var cache = null;
-  try { cache = await caches.open(CACHE); } catch (e) { cache = null; }
-  if (cache) {
-    var hit = null;
-    try { hit = await cache.match(url); } catch (e) { hit = null; }
-    if (hit) {
-      post({ type: 'progress', phase: 'download', pct: Math.round(base + span) });
-      return new Uint8Array(await hit.arrayBuffer());
-    }
-  }
-  var res = await fetch(url);
-  if (!res.ok) throw new Error('모델 내려받기 실패 (HTTP ' + res.status + ')');
-  var total = Number(res.headers.get('content-length') || 0);
-  var reader = res.body.getReader();
-  var chunks = [], got = 0;
-  while (true) {
-    var r = await reader.read();
-    if (r.done) break;
-    chunks.push(r.value);
-    got += r.value.length;
-    if (total) post({ type: 'progress', phase: 'download', pct: Math.round(base + (got / total) * span) });
-  }
-  var blob = new Blob(chunks, { type: 'application/octet-stream' });
-  chunks = null;
-  if (cache) { try { await cache.put(url, new Response(blob)); } catch (e) {} }
-  return new Uint8Array(await blob.arrayBuffer());
-}
-
-async function ensure(gpu) {
-  if (sessions.vector_estimator) return;
-  if (!ort) {
-    importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/ort.webgpu.min.js');
-    ort = self.ort;
-    ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/';
-    ort.env.wasm.numThreads = 1;
-  }
-  cfg = await (await fetch(BASE + '/onnx/tts.json')).json();
-  indexer = await (await fetch(BASE + '/onnx/unicode_indexer.json')).json();
-  var eps = (gpu && self.navigator && self.navigator.gpu) ? ['webgpu', 'wasm'] : ['wasm'];
-  var lastErr = null;
-  for (var e = 0; e < eps.length; e++) {
-    try {
-      var made = {}, acc = 0;
-      for (var i = 0; i < FILES.length; i++) {
-        var f = FILES[i];
-        var bytes = await getBytes(BASE + '/onnx/' + f.file, (acc / TOTAL) * 90, (f.bytes / TOTAL) * 90);
-        made[f.key] = await ort.InferenceSession.create(bytes, { executionProviders: [eps[e]] });
-        bytes = null;
-        acc += f.bytes;
-        post({ type: 'progress', phase: 'init', pct: Math.round(90 + ((i + 1) / FILES.length) * 10) });
-      }
-      sessions = made;
-      backend = eps[e];
-      post({ type: 'progress', phase: 'init', pct: 100 });
-      return;
-    } catch (err) {
-      lastErr = err;
-      sessions = {};
-    }
-  }
-  throw lastErr || new Error('모델을 열지 못했어요');
-}
-
-async function loadStyle(voice) {
-  if (styles[voice]) return styles[voice];
-  var res = await fetch(BASE + '/voice_styles/' + voice + '.json');
-  if (!res.ok) throw new Error('목소리 파일을 받지 못했어요');
-  var st = await res.json();
-  styles[voice] = {
-    ttl: new ort.Tensor('float32', new Float32Array(st.style_ttl.data.flat(Infinity)), st.style_ttl.dims),
-    dp: new ort.Tensor('float32', new Float32Array(st.style_dp.data.flat(Infinity)), st.style_dp.dims)
+  const ST_WORKER_CFG = {
+    base: ST_REPO,
+    cache: ST_CACHE,
+    ort: ST_ORT_VER,
+    files: ST_FILES,
+    total: ST_TOTAL,
+    langs: ['en', 'ko', 'ja', 'ar', 'bg', 'cs', 'da', 'de', 'el', 'es', 'et', 'fi', 'fr', 'hi', 'hr', 'hu', 'id', 'it', 'lt', 'lv', 'nl', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'sv', 'tr', 'uk', 'vi', 'na']
   };
-  return styles[voice];
-}
 
-function preprocess(text, lang) {
-  text = String(text).normalize('NFKD');
-  text = text.replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F1E6}-\u{1F1FF}]+/gu, '');
-  var rep = { '–':'-', '‑':'-', '—':'-', '_':' ', '\u201C':'"', '\u201D':'"', '\u2018':"'", '\u2019':"'", '´':"'", '\u0060':"'", '[':' ', ']':' ', '|':' ', '/':' ', '#':' ', '→':' ', '←':' ' };
-  Object.keys(rep).forEach(function (k) { text = text.split(k).join(rep[k]); });
-  text = text.replace(/[♥☆♡©\\]/g, '');
-  text = text.replace(/@/g, ' at ');
-  text = text.replace(/ ,/g, ',').replace(/ \./g, '.').replace(/ !/g, '!').replace(/ \?/g, '?').replace(/ ;/g, ';').replace(/ :/g, ':').replace(/ '/g, "'");
-  text = text.replace(/\s+/g, ' ').trim();
-  if (!/[.!?;:,'")\]}…。」』】〉》›»]$/.test(text)) text += '.';
-  if (LANGS.indexOf(lang) < 0) lang = 'na';
-  return '<' + lang + '>' + text + '</' + lang + '>';
-}
+  /* 워커 본문: 페이지와 같은 스레드를 막지 않도록 별도 워커에서 모델을 돌린다.
+     (템플릿 문자열 대신 함수 본문을 그대로 직렬화해 이스케이프 문제를 없앤다) */
+  function stWorkerMain() {
+    'use strict';
+    var C = self.__ST_CFG || {};
+    var BASE = C.base;
+    var CACHE = C.cache;
+    var ORT_VER = C.ort;
+    var FILES = C.files || [];
+    var TOTAL = C.total || 1;
+    var LANGS = C.langs || ['en', 'ko'];
+    var ort = null, cfg = null, indexer = null, sessions = {}, styles = {}, backend = '', chain = Promise.resolve();
 
-function chunkText(text, maxLen) {
-  var out = [];
-  String(text).split(/\n+/).forEach(function (p) {
-    p = p.trim();
-    if (!p) return;
-    if (p.length <= maxLen) { out.push(p); return; }
-    var sents = p.split(/(?<=[.!?。！？…])\s+/);
-    var cur = '';
-    sents.forEach(function (s) {
-      if ((cur + ' ' + s).trim().length > maxLen && cur) { out.push(cur.trim()); cur = s; }
-      else cur = (cur ? cur + ' ' : '') + s;
-    });
-    if (cur.trim()) out.push(cur.trim());
-  });
-  return out.length ? out : [String(text).slice(0, maxLen)];
-}
+    function post(m, t) { self.postMessage(m, t || []); }
+    function mask(n) { var a = new Float32Array(n); a.fill(1); return a; }
 
-async function synthOne(text, lang, style, steps, idx, count) {
-  var prep = preprocess(text, lang);
-  var cps = Array.from(prep), len = cps.length;
-  var ids = new BigInt64Array(len);
-  for (var j = 0; j < len; j++) {
-    var cp = cps[j].codePointAt(0);
-    ids[j] = BigInt(cp < indexer.length ? indexer[cp] : -1);
-  }
-  var textIds = new ort.Tensor('int64', ids, [1, len]);
-  var textMask = new ort.Tensor('float32', mask(len), [1, 1, len]);
-  var dpOut = await sessions.duration_predictor.run({ text_ids: textIds, style_dp: style.dp, text_mask: textMask });
-  var dur = Number(dpOut.duration.data[0]);
-  var teOut = await sessions.text_encoder.run({ text_ids: textIds, style_ttl: style.ttl, text_mask: textMask });
-  var textEmb = teOut.text_emb;
-  var sr = cfg.ae.sample_rate;
-  var chunkSize = cfg.ae.base_chunk_size * cfg.ttl.chunk_compress_factor;
-  var latentDim = cfg.ttl.latent_dim * cfg.ttl.chunk_compress_factor;
-  var wavLen = Math.floor(dur * sr);
-  var latentLen = Math.max(1, Math.floor((wavLen + chunkSize - 1) / chunkSize));
-  var xt = new Float32Array(latentDim * latentLen);
-  for (var i = 0; i < xt.length; i++) {
-    var u1 = Math.max(0.0001, Math.random()), u2 = Math.random();
-    xt[i] = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  }
-  var latentMask = new ort.Tensor('float32', mask(latentLen), [1, 1, latentLen]);
-  var totalStepT = new ort.Tensor('float32', new Float32Array([steps]), [1]);
-  for (var step = 0; step < steps; step++) {
-    post({ type: 'step', idx: idx, count: count, step: step + 1, total: steps });
-    var out = await sessions.vector_estimator.run({
-      noisy_latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]),
-      text_emb: textEmb,
-      style_ttl: style.ttl,
-      latent_mask: latentMask,
-      text_mask: textMask,
-      current_step: new ort.Tensor('float32', new Float32Array([step]), [1]),
-      total_step: totalStepT
-    });
-    xt = new Float32Array(out.denoised_latent.data);
-  }
-  var voc = await sessions.vocoder.run({ latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]) });
-  return new Float32Array(voc.wav_tts.data);
-}
-
-async function speak(id, text, lang, voice, steps) {
-  try {
-    if (!sessions.vector_estimator) await ensure(false);
-    var style = await loadStyle(voice);
-    var maxLen = (lang === 'ko' || lang === 'ja') ? 120 : 300;
-    var pieces = chunkText(text, maxLen);
-    var sr = cfg.ae.sample_rate;
-    var gap = Math.floor(0.25 * sr);
-    var total = 0;
-    var parts = [];
-    for (var p = 0; p < pieces.length; p++) {
-      var wav = await synthOne(pieces[p], lang, style, steps, p, pieces.length);
-      parts.push(wav);
-      total += wav.length + (p < pieces.length - 1 ? gap : 0);
+    async function getBytes(url, base, span) {
+      var cache = null;
+      try { cache = await caches.open(CACHE); } catch (e) { cache = null; }
+      if (cache) {
+        var hit = null;
+        try { hit = await cache.match(url); } catch (e) { hit = null; }
+        if (hit) {
+          post({ type: 'progress', phase: 'download', pct: Math.round(base + span) });
+          return new Uint8Array(await hit.arrayBuffer());
+        }
+      }
+      var res = await fetch(url);
+      if (!res.ok) throw new Error('모델 내려받기 실패 (HTTP ' + res.status + ')');
+      var total = Number(res.headers.get('content-length') || 0);
+      var reader = res.body.getReader();
+      var chunks = [], got = 0;
+      while (true) {
+        var r = await reader.read();
+        if (r.done) break;
+        chunks.push(r.value);
+        got += r.value.length;
+        if (total) post({ type: 'progress', phase: 'download', pct: Math.round(base + (got / total) * span) });
+      }
+      var blob = new Blob(chunks, { type: 'application/octet-stream' });
+      chunks = null;
+      if (cache) { try { await cache.put(url, new Response(blob)); } catch (e) {} }
+      return new Uint8Array(await blob.arrayBuffer());
     }
-    var pcm = new Float32Array(total);
-    var off = 0;
-    for (var i = 0; i < parts.length; i++) {
-      pcm.set(parts[i], off);
-      off += parts[i].length + (i < parts.length - 1 ? gap : 0);
-    }
-    post({ type: 'audio', id: id, sr: sr, pcm: pcm.buffer }, [pcm.buffer]);
-  } catch (e) {
-    post({ type: 'error', id: id, message: (e && e.message) || String(e) });
-  }
-}
 
-self.onmessage = function (ev) {
-  var m = ev.data || {};
-  if (m.type === 'load') {
-    chain = chain.then(function () {
-      return ensure(!!m.gpu).then(function () { post({ type: 'ready', id: m.id, backend: backend }); }, function (e) { post({ type: 'error', id: m.id, message: (e && e.message) || String(e) }); });
-    });
-  } else if (m.type === 'speak') {
-    chain = chain.then(function () { return speak(m.id, m.text, m.lang, m.voice, m.steps); });
+    async function ensure(gpu) {
+      if (sessions.vector_estimator) return;
+      if (!ort) {
+        importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/ort.webgpu.min.js');
+        ort = self.ort;
+        ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/';
+        ort.env.wasm.numThreads = 1;
+      }
+      cfg = await (await fetch(BASE + '/onnx/tts.json')).json();
+      indexer = await (await fetch(BASE + '/onnx/unicode_indexer.json')).json();
+      var eps = (gpu && self.navigator && self.navigator.gpu) ? ['webgpu', 'wasm'] : ['wasm'];
+      var lastErr = null;
+      for (var e = 0; e < eps.length; e++) {
+        try {
+          var made = {}, acc = 0;
+          for (var i = 0; i < FILES.length; i++) {
+            var f = FILES[i];
+            var bytes = await getBytes(BASE + '/onnx/' + f.file, (acc / TOTAL) * 90, (f.bytes / TOTAL) * 90);
+            made[f.key] = await ort.InferenceSession.create(bytes, { executionProviders: [eps[e]] });
+            bytes = null;
+            acc += f.bytes;
+            post({ type: 'progress', phase: 'init', pct: Math.round(90 + ((i + 1) / FILES.length) * 10) });
+          }
+          sessions = made;
+          backend = eps[e];
+          post({ type: 'progress', phase: 'init', pct: 100 });
+          return;
+        } catch (err) {
+          lastErr = err;
+          sessions = {};
+        }
+      }
+      throw lastErr || new Error('모델을 열지 못했어요');
+    }
+
+    async function loadStyle(voice) {
+      if (styles[voice]) return styles[voice];
+      var res = await fetch(BASE + '/voice_styles/' + voice + '.json');
+      if (!res.ok) throw new Error('목소리 파일을 받지 못했어요');
+      var st = await res.json();
+      styles[voice] = {
+        ttl: new ort.Tensor('float32', new Float32Array(st.style_ttl.data.flat(Infinity)), st.style_ttl.dims),
+        dp: new ort.Tensor('float32', new Float32Array(st.style_dp.data.flat(Infinity)), st.style_dp.dims)
+      };
+      return styles[voice];
+    }
+
+    var EMOJI = /[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F1E6}-\u{1F1FF}]+/gu;
+    var REPLACE_FROM = ['–', '‑', '—', '_', '\u201C', '\u201D', '\u2018', '\u2019', '´', '`', '[', ']', '|', '/', '#', '→', '←', '♥', '☆', '♡', '©', String.fromCharCode(92)];
+    var REPLACE_TO = ['-', '-', '-', ' ', '"', '"', "'", "'", "'", "'", ' ', ' ', ' ', ' ', ' ', ' ', ' ', '', '', '', '', ''];
+    var END_PUNCT = /[.!?;:,'")\] }…。」』】〉》›»]$/;
+
+    function preprocess(text, lang) {
+      text = String(text).normalize('NFKD');
+      text = text.replace(EMOJI, '');
+      for (var k = 0; k < REPLACE_FROM.length; k++) text = text.split(REPLACE_FROM[k]).join(REPLACE_TO[k]);
+      text = text.replace(/@/g, ' at ');
+      text = text.replace(/ ,/g, ',').replace(/ \./g, '.').replace(/ !/g, '!').replace(/ \?/g, '?').replace(/ ;/g, ';').replace(/ :/g, ':').replace(/ '/g, "'");
+      text = text.replace(/\s+/g, ' ').trim();
+      if (!END_PUNCT.test(text)) text += '.';
+      if (LANGS.indexOf(lang) < 0) lang = 'na';
+      return '<' + lang + '>' + text + '</' + lang + '>';
+    }
+
+    function chunkText(text, maxLen) {
+      var out = [];
+      String(text).split(/\n+/).forEach(function (p) {
+        p = p.trim();
+        if (!p) return;
+        if (p.length <= maxLen) { out.push(p); return; }
+        var sents = p.split(/(?<=[.!?。！？…])\s+/);
+        var cur = '';
+        sents.forEach(function (s) {
+          if ((cur + ' ' + s).trim().length > maxLen && cur) { out.push(cur.trim()); cur = s; }
+          else cur = (cur ? cur + ' ' : '') + s;
+        });
+        if (cur.trim()) out.push(cur.trim());
+      });
+      return out.length ? out : [String(text).slice(0, maxLen)];
+    }
+
+    async function synthOne(text, lang, style, steps, idx, count) {
+      var prep = preprocess(text, lang);
+      var cps = Array.from(prep), len = cps.length;
+      var ids = new BigInt64Array(len);
+      for (var j = 0; j < len; j++) {
+        var cp = cps[j].codePointAt(0);
+        ids[j] = BigInt(cp < indexer.length ? indexer[cp] : -1);
+      }
+      var textIds = new ort.Tensor('int64', ids, [1, len]);
+      var textMask = new ort.Tensor('float32', mask(len), [1, 1, len]);
+      var dpOut = await sessions.duration_predictor.run({ text_ids: textIds, style_dp: style.dp, text_mask: textMask });
+      var dur = Number(dpOut.duration.data[0]);
+      var teOut = await sessions.text_encoder.run({ text_ids: textIds, style_ttl: style.ttl, text_mask: textMask });
+      var textEmb = teOut.text_emb;
+      var sr = cfg.ae.sample_rate;
+      var chunkSize = cfg.ae.base_chunk_size * cfg.ttl.chunk_compress_factor;
+      var latentDim = cfg.ttl.latent_dim * cfg.ttl.chunk_compress_factor;
+      var wavLen = Math.floor(dur * sr);
+      var latentLen = Math.max(1, Math.floor((wavLen + chunkSize - 1) / chunkSize));
+      var xt = new Float32Array(latentDim * latentLen);
+      for (var i = 0; i < xt.length; i++) {
+        var u1 = Math.max(0.0001, Math.random()), u2 = Math.random();
+        xt[i] = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+      }
+      var latentMask = new ort.Tensor('float32', mask(latentLen), [1, 1, latentLen]);
+      var totalStepT = new ort.Tensor('float32', new Float32Array([steps]), [1]);
+      for (var step = 0; step < steps; step++) {
+        post({ type: 'step', idx: idx, count: count, step: step + 1, total: steps });
+        var out = await sessions.vector_estimator.run({
+          noisy_latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]),
+          text_emb: textEmb,
+          style_ttl: style.ttl,
+          latent_mask: latentMask,
+          text_mask: textMask,
+          current_step: new ort.Tensor('float32', new Float32Array([step]), [1]),
+          total_step: totalStepT
+        });
+        xt = new Float32Array(out.denoised_latent.data);
+      }
+      var voc = await sessions.vocoder.run({ latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]) });
+      return new Float32Array(voc.wav_tts.data);
+    }
+
+    async function speak(id, text, lang, voice, steps) {
+      try {
+        if (!sessions.vector_estimator) await ensure(false);
+        var style = await loadStyle(voice);
+        var maxLen = (lang === 'ko' || lang === 'ja') ? 120 : 300;
+        var pieces = chunkText(text, maxLen);
+        var sr = cfg.ae.sample_rate;
+        var gap = Math.floor(0.25 * sr);
+        var total = 0;
+        var parts = [];
+        for (var p = 0; p < pieces.length; p++) {
+          var wav = await synthOne(pieces[p], lang, style, steps, p, pieces.length);
+          parts.push(wav);
+          total += wav.length + (p < pieces.length - 1 ? gap : 0);
+        }
+        var pcm = new Float32Array(total);
+        var off = 0;
+        for (var i = 0; i < parts.length; i++) {
+          pcm.set(parts[i], off);
+          off += parts[i].length + (i < parts.length - 1 ? gap : 0);
+        }
+        post({ type: 'audio', id: id, sr: sr, pcm: pcm.buffer }, [pcm.buffer]);
+      } catch (e) {
+        post({ type: 'error', id: id, message: (e && e.message) || String(e) });
+      }
+    }
+
+    self.onmessage = function (ev) {
+      var m = ev.data || {};
+      if (m.type === 'load') {
+        chain = chain.then(function () {
+          return ensure(!!m.gpu).then(
+            function () { post({ type: 'ready', id: m.id, backend: backend }); },
+            function (e) { post({ type: 'error', id: m.id, message: (e && e.message) || String(e) }); }
+          );
+        });
+      } else if (m.type === 'speak') {
+        chain = chain.then(function () { return speak(m.id, m.text, m.lang, m.voice, m.steps); });
+      }
+    };
   }
-};
-`;
+
+  const ST_WORKER_SRC = 'self.__ST_CFG = ' + JSON.stringify(ST_WORKER_CFG) + ';(' + stWorkerMain.toString() + ')();';
 
   const OND = {
     worker: null, ready: false, state: 'idle', pct: 0, phase: '', backend: '', error: '',
