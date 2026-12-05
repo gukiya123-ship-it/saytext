@@ -354,6 +354,8 @@
     $('docTitle').textContent = R.doc.title;
     const meta = $('docMeta');
     meta.textContent = docMetaLine();
+    const allText = R.doc.paras.slice(0, 40).map((p) => p.text).join(' ').slice(0, 3000);
+    $('btnLangBadge').textContent = langLabel(allText);
     $('btnSaveToLib').textContent = R.doc.fav ? '★' : '☆';
     setMode('read');
     updateChapterNav();
@@ -1831,6 +1833,15 @@
     const tabParam = (location.search.match(/[?&]tab=(read|import|rec|lib|set)/) || [])[1];
     if (tabParam) switchView(tabParam);
     window.__saytextReady = true;
+    window.__saytextDebug = () => ({
+      title: R.doc ? R.doc.title : null,
+      idx: R.idx,
+      total: R.segs.length,
+      playing: R.playing,
+      paused: R.paused,
+      voices: allVoices.length,
+      segs: R.segs.slice(0, 12).map((s) => s.lang + '|' + s.text.slice(0, 24))
+    });
 
     // service worker
     if ('serviceWorker' in navigator) {
