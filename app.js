@@ -77,7 +77,7 @@
     voices: {},
     focus: false,
     autoScroll: true,
-    wordHL: true,
+    wordHL: false,
     fontSize: 18,
     engine: 'ai',
     readModel: DEFAULT_READ_MODEL,
@@ -506,17 +506,7 @@
     updatePlayUI();
   }
   function markWordEl(el, charIndex) {
-    qsa('w.on', el).forEach((w) => w.classList.remove('on'));
-    let acc = 0;
-    for (let n = 0; n < el.childNodes.length; n++) {
-      const node = el.childNodes[n];
-      const len = node.textContent.length;
-      if (charIndex < acc + len || n === el.childNodes.length - 1) {
-        if (node.nodeType === 1) node.classList.add('on');
-        break;
-      }
-      acc += len;
-    }
+    return;
   }
   /* 단어 경계 이벤트가 없는 플랫폼용 추정 하이라이트 */
   let paceTimer = null;
