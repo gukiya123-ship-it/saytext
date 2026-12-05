@@ -467,6 +467,32 @@
       acc += len;
     }
   }
+  /* 단어 경계 이벤트가 없는 플랫폼용 추정 하이라이트 */
+  let paceTimer = null;
+  function stopWordPacing() {
+    if (paceTimer) { clearInterval(paceTimer); paceTimer = null; }
+  }
+  function startWordPacing(el, my) {
+    stopWordPacing();
+    if (!el || !S.wordHL) return;
+    const words = qsa('w', el);
+    if (words.length < 2) return;
+    const cps = 12 * clamp(S.rate, 0.5, 2.5);
+    let acc = 0;
+    const marks = words.map((w) => { acc += w.textContent.length + 1; return (acc / cps) * 1000; });
+    const t0 = Date.now();
+    paceTimer = setInterval(() => {
+      if (my !== speakId || R.paused) return;
+      const passed = Date.now() - t0;
+      let k = 0;
+      while (k < marks.length - 1 && marks[k] < passed) k++;
+      const w = words[k];
+      if (w && !w.classList.contains('on')) {
+        qsa('w.on', el).forEach((x) => x.classList.remove('on'));
+        w.classList.add('on');
+      }
+    }, 140);
+  }
   function scrollToEl(el) {
     const rect = el.getBoundingClientRect();
     const top = window.scrollY + rect.top;
@@ -502,10 +528,12 @@
       if (my !== speakId) return;
       R.playing = true; R.paused = false;
       updatePlayUI();
+      startWordPacing(R.segEls[i], my);
     };
     u.onboundary = (ev) => {
       if (my !== speakId) return;
       if (typeof ev.charIndex === 'number' && S.wordHL) {
+        stopWordPacing();
         const el = R.segEls[i];
         if (el) markWordEl(el, ev.charIndex);
       }
@@ -544,12 +572,14 @@
     if (R.playing && window.speechSynthesis.paused) {
       window.speechSynthesis.resume();
       R.paused = false;
+      startWordPacing(R.segEls[R.idx], speakId);
       updatePlayUI();
       return;
     }
     if (R.playing) {
       window.speechSynthesis.pause();
       R.paused = true;
+      stopWordPacing();
       updatePlayUI();
       return;
     }
@@ -557,6 +587,7 @@
   }
   function stopPlayback(finished) {
     speakId++;
+    stopWordPacing();
     try { window.speechSynthesis.cancel(); } catch (e) {}
     R.playing = false;
     R.paused = false;
@@ -972,7 +1003,7 @@
         bar.style.width = Math.round(((i + 1) / chunks.length) * 100) + '%';
       }
       const merged = mergeBuffers(blobs);
-      const stem = (R.doc.title || 'saytext').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+      const stem = (R.doc.title || 'saytext').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').slice(0, 36).trim();
       let outBlob, ext;
       if (format === 'wav') {
         stat.textContent = 'WAV로 변환 중…';
@@ -1202,13 +1233,14 @@
       const titleEl = dom.querySelector('h1,h2,title');
       const title = titleEl ? (titleEl.textContent || '').trim().replace(/\s+/g, ' ') : '장 ' + n;
       const chapStart = paras.length;
-      if (title) paras.push({ text: title.slice(0, 90), isHeading: true });
       let blocks = qsa('p,h1,h2,h3,h4,li,blockquote,div', dom);
       blocks = blocks.filter((b) => {
         if (['P', 'LI', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4'].indexOf(b.tagName) < 0) return false;
         if (b.querySelector('p,li,h1,h2,h3,blockquote')) return false;
         return (b.textContent || '').trim().length > 1;
       });
+      const firstText = blocks.length ? (blocks[0].textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90) : '';
+      if (title && firstText !== title.slice(0, 90)) paras.push({ text: title.slice(0, 90), isHeading: true });
       if (!blocks.length) {
         textToParas(dom.body ? dom.body.textContent : '').forEach((t) => paras.push(t));
       } else {
@@ -1367,13 +1399,21 @@
   function cleanupArticle(md) {
     let t = String(md || '');
     t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
-    t = t.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');
+    // 위키 각주 [[1]](url) 형태
+    t = t.replace(/\[\[[^\]]*\]\]\([^)]*\)/g, ' ');
+    // 일반 링크 [글](url) — 중첩 괄호 때문에 두 번 적용
+    t = t.replace(/\[([^\[\]]*)\]\([^)]*\)/g, '$1');
+    t = t.replace(/\[([^\[\]]*)\]\([^)]*\)/g, '$1');
+    t = t.replace(/\[\[?[^\]]*\]\]?/g, ' ');
+    t = t.replace(/\]\([^)]*\)/g, ' ');
+    // 표·구분선줄 제거
+    t = t.split('\n').filter((l) => !/^\s*\|/.test(l)).join('\n');
     t = t.replace(/^\s{0,3}#{1,6}\s*/gm, '');
-    t = t.replace(/^\s*[-*+]\s+/gm, '');
+    t = t.replace(/^\s*[-*+>]\s+/gm, '');
     t = t.replace(/\*\*([^*]+)\*\*/g, '$1');
     t = t.replace(/`{1,3}([^`]*)`{1,3}/g, '$1');
-    t = t.replace(/^\s*>\s?/gm, '');
-    t = t.replace(/\[(Image|이미지)[^\]]*\][^\n]*/g, '');
+    t = t.replace(/^\s*(Image|이미지)\s*\d+.*$/gim, '');
+    t = t.replace(/[ \t]{2,}/g, ' ');
     t = t.replace(/\n{3,}/g, '\n\n');
     return t.trim();
   }
