@@ -2382,6 +2382,15 @@
     document.body.classList.add('view-read');
     restoreLastSession();
 
+    // TEMP: 배치 가져오기 자체 시험 (?test=batch) — 검증 후 제거
+    if (/[?&]test=batch/.test(location.search)) {
+      setTimeout(() => {
+        const a = new File(['배치 테스트 A 문서입니다. 첫 번째 파일이 열려야 합니다.\n두 번째 문장입니다.'], '배치A.txt', { type: 'text/plain' });
+        const b = new File(['배치 테스트 B 문서입니다. 보관함에 함께 저장되어야 합니다.\n목록에서 골라 읽을 수 있습니다.'], '배치B.txt', { type: 'text/plain' });
+        importFiles([a, b]);
+      }, 1200);
+    }
+
     const tabParam = (location.search.match(/[?&]tab=(read|import|rec|lib|set)/) || [])[1];
     if (tabParam) switchView(tabParam);
     window.__saytextReady = true;
