@@ -1147,15 +1147,16 @@
       if (loading) hint.textContent = '처음 한 번만 받아요 (약 398MB). 받아 둔 모델은 이 기기에 남아 다음에는 바로 읽어요.';
       else if (OND.state === 'ready') hint.textContent = '이 기기에서만 계산해요. 인터넷·크레딧 없이 44.1kHz 음성으로 읽어요.' + (OND.backend ? ' · ' + (OND.backend === 'webgpu' ? 'GPU' : 'CPU') : '');
       else if (OND.state === 'error') hint.textContent = '모델을 열지 못했어요: ' + OND.error;
+      else if (OND.state === 'cached') hint.textContent = '모델을 받아 둔 상태예요 (약 398MB). 읽기를 시작하면 이 기기에서 바로 준비해요.';
       else hint.textContent = '한 번만 모델(약 398MB)을 받으면 무료로 AI 목소리를 만들어요. 받지 않아도 기기 목소리로 읽을 수 있어요.';
     }
-    if (btn) btn.textContent = OND.state === 'ready' ? '모델 다시 준비' : '모델 받기 (약 398MB)';
+    if (btn) btn.textContent = OND.state === 'ready' ? '모델 다시 준비' : (OND.state === 'cached' ? '지금 준비' : '모델 받기 (약 398MB)');
   }
   function pcmWav(pcm, sr) {
     const len = pcm.length;
     let peak = 0;
-    for (let i = 0; i < len; i += 3) { const a = Math.abs(pcm[i]); if (a > peak) peak = a; }
-    const gain = peak > 0 ? Math.min(2.6, 0.92 / peak) : 1;
+    for (let i = 0; i < len; i++) { const v = pcm[i] < 0 ? -pcm[i] : pcm[i]; if (v > peak) peak = v; }
+    const gain = peak > 0 ? Math.min(2.6, 0.9 / peak) : 1;
     const buf = new ArrayBuffer(44 + len * 2);
     const view = new DataView(buf);
     const ws = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
@@ -1669,7 +1670,7 @@
     if ($('devRows')) $('devRows').hidden = k !== 'dev';
     if ($('srvRows')) $('srvRows').hidden = k !== 'srv';
     if ($('engineHint')) $('engineHint').textContent = '서버 AI는 문장마다 서버에서 음성을 만들어 이어 읽어요. 읽는 글이 중계 서버를 거치고 글자 수만큼 크레딧을 써요(짧은 문장 하나 대략 1원 안팎). 연결이 안 되면 자동으로 기기 목소리로 넘어가요.';
-    renderOndStatus();
+    renderOndControls();
     updatePlayUI();
   }
   function setEngine(eng, silent) {
@@ -1775,7 +1776,7 @@
           : '<p class="hint" style="margin:8px 2px">이 브라우저에서 기기 목소리를 찾지 못했어요. Edge나 기기 TTS 음성을 확인해 주세요.</p>');
     }
     const note = k === 'ond'
-      ? (OND.state === 'ready' ? '이 기기에서 바로 만들어요. 처음 문장은 몇 초 걸릴 수 있어요.' : (OND.state === 'loading' ? '모델 준비 중 ' + OND.pct + '%' : '모델(약 398MB)을 한 번 받아야 해요.'))
+      ? (OND.state === 'ready' ? '이 기기에서 바로 만들어요. 처음 문장은 몇 초 걸릴 수 있어요.' : (OND.state === 'loading' ? '모델 준비 중 ' + OND.pct + '%' : (OND.state === 'cached' ? '모델을 받아 뒀어요. 고르면 준비해서 읽어요.' : '모델(약 398MB)을 한 번 받아야 해요.')))
       : (k === 'dev' ? '크레딧 0원. 목록에 자연 음성(Edge)이 있으면 그게 가장 좋아요.' : '글자 수만큼 크레딧을 써요. 연결이 안 되면 기기 목소리로 넘어가요.');
     openSheet('<h3>목소리</h3>' +
       '<div class="seg seg3" id="vsSeg">' +
@@ -1785,7 +1786,7 @@
       '</div>' +
       '<div class="vs-list">' + list + '</div>' +
       '<p class="hint" id="vsHint" style="margin-top:10px">' + esc(note) + '</p>' +
-      (k === 'ond' && OND.state !== 'ready' ? '<button class="btn primary grow" id="vsOndLoad" style="margin-top:8px">모델 받기 (약 398MB)</button>' : '') +
+      (k === 'ond' && OND.state !== 'ready' ? '<button class="btn primary grow" id="vsOndLoad" style="margin-top:8px">' + (OND.state === 'cached' ? '지금 준비' : '모델 받기 (약 398MB)') + '</button>' : '') +
       '<div class="row gap" style="margin-top:10px"><button class="btn ghost grow" id="vsMore">설정에서 자세히</button><button class="btn ghost grow" id="vsClose">닫기</button></div>');
     qsa('#sheetBody .vs-row').forEach((b) => b.addEventListener('click', () => {
       applyVoiceChoice(b.dataset.v);
@@ -3050,6 +3051,9 @@
 
     // 온디바이스 무료 AI 설정
     renderOndControls();
+    ondModelsCached().then((ok) => {
+      if (ok && OND.state === 'idle') { OND.state = 'cached'; renderOndStatus(); }
+    });
     if ($('setOndVoice')) $('setOndVoice').addEventListener('change', (e) => setOndVoice(e.target.value));
     if ($('setOndSteps')) $('setOndSteps').addEventListener('change', (e) => {
       S.ondSteps = Number(e.target.value) === 4 ? 4 : 8;
