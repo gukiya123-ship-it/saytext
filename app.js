@@ -125,8 +125,9 @@
     const s = Object.assign({}, DEFAULTS, raw || {});
     s.tts = Object.assign({}, DEFAULT_TTS, (raw && raw.tts) || {});
     s.tts.relays = normalizeRelays(s.tts.relays);
-    /* 예전 저장값(ai/device)을 새 엔진 이름으로 옮긴다 */
-    if (s.engine === 'ai') s.engine = 'srv';
+    /* 예전 저장값(ai/device)을 새 엔진 이름으로 옮긴다.
+       'ai'는 예전 기본값이었으므로, 크레딧이 새지 않게 기기·Edge(무료)로 옮긴다. */
+    if (s.engine === 'ai') s.engine = 'dev';
     if (s.engine === 'device') s.engine = 'dev';
     if (['srv', 'dev', 'ond'].indexOf(s.engine) < 0) s.engine = 'dev';
     if (ST_STYLE_IDS.indexOf(s.ondVoice) < 0) s.ondVoice = 'M1';
