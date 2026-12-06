@@ -97,6 +97,11 @@
     wordHL: false,
     fontSize: 18,
     engine: 'ond',
+    skipJunk: false,
+    skipParens: true,
+    skipUrls: true,
+    skipNumLines: true,
+    offlineCache: true,
     readModel: DEFAULT_READ_MODEL,
     readVoice: DEFAULT_READ_VOICE[DEFAULT_READ_MODEL],
     ondVoice: 'M1',
@@ -134,6 +139,13 @@
     if (!raw || raw.ondStepsVer !== 3) { s.ondSteps = 8; s.ondStepsVer = 3; }
     else if (Number(s.ondSteps) !== 4) s.ondSteps = 8;
     s.ondGpu = !!s.ondGpu;
+    s.skipJunk = !!s.skipJunk;
+    s.skipParens = s.skipParens !== false;
+    s.skipUrls = s.skipUrls !== false;
+    s.skipNumLines = s.skipNumLines !== false;
+    s.offlineCache = s.offlineCache !== false;
+    s.rate = clamp(Number(s.rate) || 1, 0.5, 3);
+    s.fontSize = clamp(Number(s.fontSize) || 18, 15, 28);
     if (!AI_VOICES[s.readModel]) s.readModel = DEFAULT_READ_MODEL;
     const allowed = (AI_VOICES[s.readModel] || []).map((v) => v[0]);
     if (allowed.indexOf(s.readVoice) < 0) s.readVoice = defaultReadVoiceFor(s.readModel);
@@ -267,8 +279,6 @@
       renderVoiceRows();
       renderLandVoice();
       renderAbout();
-      const badge = $('brandSub');
-      if (badge && !badge.dataset.locked) badge.textContent = '음성 ' + allVoices.length + '개 준비됨';
     }
   }
   function readModel() { return S.readModel || DEFAULT_READ_MODEL; }
@@ -398,6 +408,57 @@
     // 문단 단위로 나눠 문장 배열을 평평하게 반환
     return String(text || '').split(/\n+/).reduce((acc, line) => acc.concat(splitSentences(line)), []);
   }
+
+  /* ───────────── 읽기 필터 (괄호·주소·각주 건너뛰기) ─────────────
+     문단을 {text, skip} 조각으로 나눈다. skip 조각은 화면에 흐리게 보이고 읽지 않는다. */
+  const FILTER_L = '\u0001';
+  const FILTER_R = '\u0002';
+  const NUM_LINE_RE = /^\s*(?:[\[\(]?\s*(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,6}|[*†‡§])\s*[\]\)]?[.)]?)\s*$/;
+
+  function mergeParts(list) {
+    const out = [];
+    list.forEach((p) => {
+      if (!p || !p.text) return;
+      const last = out[out.length - 1];
+      if (last && last.skip === p.skip) last.text += p.text;
+      else out.push({ text: p.text, skip: !!p.skip });
+    });
+    return out;
+  }
+
+  function filterParts(text) {
+    const src = String(text == null ? '' : text);
+    if (!src) return [];
+    if (!S.skipJunk) return [{ text: src, skip: false }];
+    let marked = src;
+    if (S.skipParens !== false) {
+      marked = marked.replace(/\([^()]*\)/g, (m) => FILTER_L + m + FILTER_R);
+      marked = marked.replace(/\[[^\[\]]*\]/g, (m) => FILTER_L + m + FILTER_R);
+      marked = marked.replace(/【[^】]*】/g, (m) => FILTER_L + m + FILTER_R);
+      marked = marked.replace(/〔[^〕]*〕/g, (m) => FILTER_L + m + FILTER_R);
+    }
+    if (S.skipUrls !== false) {
+      marked = marked.replace(/(?:https?:\/\/|www\.)[^\s\u0001\u0002]+/gi, (m) => FILTER_L + m + FILTER_R);
+    }
+    const parts = [];
+    marked.split(/(\u0001[^\u0002]*\u0002)/).forEach((chunk) => {
+      if (!chunk) return;
+      if (chunk.charAt(0) === FILTER_L) parts.push({ text: chunk.slice(1, -1), skip: true });
+      else parts.push({ text: chunk, skip: false });
+    });
+    if (S.skipNumLines === false) return mergeParts(parts);
+    const out = [];
+    parts.forEach((p) => {
+      if (p.skip) { out.push(p); return; }
+      const lines = p.text.split('\n');
+      lines.forEach((line, i) => {
+        const tail = i < lines.length - 1 ? '\n' : '';
+        if (!line.trim()) { out.push({ text: line + tail, skip: false }); return; }
+        out.push({ text: line + tail, skip: NUM_LINE_RE.test(line) });
+      });
+    });
+    return mergeParts(out);
+  }
   function textToParas(text) {
     return String(text || '')
       .replace(/\r\n?/g, '\n')
@@ -428,11 +489,17 @@
 
   function buildSegments(paras) {
     const segs = [];
-    R.paraSegStart = new Array(paras.length).fill(-1);
+    R.paraParts = new Array(paras.length);
+    R.paraCum = new Array(paras.length + 1).fill(0);
     paras.forEach((p, pi) => {
-      const sents = splitSentences(p.text);
-      if (sents.length && R.paraSegStart[pi] < 0) R.paraSegStart[pi] = segs.length;
-      sents.forEach((s) => segs.push({ pi: pi, text: s, lang: detectLang(s) }));
+      const parts = filterParts(p.text);
+      R.paraParts[pi] = parts;
+      parts.forEach((part) => {
+        if (part.skip) return;
+        const sents = splitSentences(part.text);
+        sents.forEach((s) => segs.push({ pi: pi, text: s, lang: detectLang(s) }));
+      });
+      R.paraCum[pi + 1] = segs.length;
     });
     return segs;
   }
@@ -461,7 +528,8 @@
       chapters: doc.chapters || [],
       createdAt: doc.createdAt || Date.now(),
       updatedAt: Date.now(),
-      fav: !!doc.fav
+      fav: !!doc.fav,
+      tags: doc.tags || []
     };
     R.segs = buildSegments(cleanParas);
     R.segEls = new Array(R.segs.length);
@@ -479,6 +547,8 @@
     updatePlayUI();
     updateReadProgress();
     showPlayer(true);
+    syncQueueWithDoc();
+    updateJumpBtn();
     if (opts.autoplay) speakAt(R.idx);
     else warmCurrentVoice();
     saveLastSession();
@@ -504,32 +574,41 @@
     const start = R.renderedParas;
     const end = Math.min(R.doc.paras.length, start + R.batch);
     const frag = document.createDocumentFragment();
-    let segPtr = R.paraSegStart && R.paraSegStart[start] >= 0 ? R.paraSegStart[start] : R.segs.length;
+    let segPtr = (R.paraCum && R.paraCum[start]) || 0;
     for (let pi = start; pi < end; pi++) {
       const p = R.doc.paras[pi];
+      const parts = (R.paraParts && R.paraParts[pi]) || filterParts(p.text);
       const el = document.createElement('p');
       if (p.isHeading) el.className = 'ch-title';
-      let sents = splitSentences(p.text);
-      sents.forEach((s) => {
-        const i = segPtr++;
-        const span = document.createElement('span');
-        span.className = 's';
-        span.dataset.i = String(i);
-        const words = s.match(/\S+\s*/g) || [s];
-        words.forEach((w) => {
-          const t = w.replace(/\s+$/, '');
-          const sp = w.slice(t.length);
-          const we = document.createElement('w');
-          we.textContent = t;
-          span.appendChild(we);
-          if (sp) span.appendChild(document.createTextNode(sp));
+      parts.forEach((part) => {
+        if (part.skip) {
+          const sk = document.createElement('span');
+          sk.className = 'sk';
+          sk.textContent = part.text;
+          el.appendChild(sk);
+          return;
+        }
+        splitSentences(part.text).forEach((s) => {
+          const i = segPtr++;
+          const span = document.createElement('span');
+          span.className = 's';
+          span.dataset.i = String(i);
+          const words = s.match(/\S+\s*/g) || [s];
+          words.forEach((w) => {
+            const t = w.replace(/\s+$/, '');
+            const sp = w.slice(t.length);
+            const we = document.createElement('w');
+            we.textContent = t;
+            span.appendChild(we);
+            if (sp) span.appendChild(document.createTextNode(sp));
+          });
+          span.addEventListener('click', () => { R.idx = i; speakAt(i); });
+          el.appendChild(span);
+          el.appendChild(document.createTextNode(' '));
+          if (R.segEls[i] === undefined) R.segEls[i] = span;
         });
-        span.addEventListener('click', () => { R.idx = i; speakAt(i); });
-        el.appendChild(span);
-        el.appendChild(document.createTextNode(' '));
-        if (R.segEls[i] === undefined) R.segEls[i] = span;
       });
-      frag.appendChild(el);
+      if (parts.length) frag.appendChild(el);
     }
     const sentinel = qs('#readSentinel');
     if (sentinel) sentinel.remove();
@@ -560,6 +639,51 @@
     }
   }
 
+  /* ── 지금 읽는 문장으로 돌아가기 ──
+     사용자가 직접 스크롤해 다른 곳을 보는 동안에는 자동 스크롤로 끌고 가지 않고,
+     화면에 현재 문장이 벗어나 있을 때만 돌아가기 버튼을 띄운다. */
+  const JUMP = { hold: false, lastAuto: 0 };
+  function noteAutoScroll() { JUMP.lastAuto = Date.now(); }
+  function currentSegEl() { return R.doc ? (R.segEls[R.idx] || null) : null; }
+  function bodyScroller() {
+    const body = $('readerBody');
+    if (body && body.scrollHeight > body.clientHeight + 4 && getComputedStyle(body).overflowY === 'auto') return body;
+    return null;
+  }
+  function segVisible(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const box = bodyScroller();
+    if (box) {
+      const br = box.getBoundingClientRect();
+      return r.bottom > br.top + 6 && r.top < br.bottom - 6;
+    }
+    return r.bottom > 4 && r.top < window.innerHeight - 4;
+  }
+  function updateJumpBtn() {
+    const btn = $('jumpNow');
+    if (!btn) return;
+    const el = currentSegEl();
+    if (!el) { btn.hidden = true; return; }
+    if (segVisible(el)) {
+      btn.hidden = true;
+      if (JUMP.hold) JUMP.hold = false;
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    const box = bodyScroller();
+    const mid = box ? (box.getBoundingClientRect().top + box.clientHeight / 2) : window.innerHeight / 2;
+    const ico = btn.querySelector('i');
+    if (ico) ico.textContent = r.top > mid ? '↓' : '↑';
+    btn.hidden = false;
+  }
+  function jumpToCurrent() {
+    JUMP.hold = false;
+    const el = currentSegEl();
+    if (el) scrollToEl(el, true);
+    updateJumpBtn();
+  }
+
   function highlight(i, charIdx, noScroll) {
     const prev = qs('.reader-body .s.cur');
     if (prev) {
@@ -570,9 +694,10 @@
     if (!el) return;
     el.classList.add('cur');
     if (charIdx >= 0 && S.wordHL) markWordEl(el, charIdx);
-    if (!noScroll && S.autoScroll) scrollToEl(el);
+    if (!noScroll && S.autoScroll && !JUMP.hold) scrollToEl(el);
     updateReadProgress();
     updatePlayUI();
+    updateJumpBtn();
   }
   function markWordEl(el, charIndex) {
     return;
@@ -603,7 +728,9 @@
       }
     }, 140);
   }
-  function scrollToEl(el) {
+  function scrollToEl(el, force) {
+    if (!el) return;
+    noteAutoScroll();
     const body = $('readerBody');
     // 가로보기처럼 본문 상자가 직접 스크롤되면 그 상자를 움직인다
     if (body && body.scrollHeight > body.clientHeight + 4 && getComputedStyle(body).overflowY === 'auto') {
@@ -611,7 +738,7 @@
       const br = body.getBoundingClientRect();
       const top = body.scrollTop + (r.top - br.top);
       const target = top - body.clientHeight * 0.32;
-      if (Math.abs((r.top - br.top) - body.clientHeight * 0.38) > 60) {
+      if (force || Math.abs((r.top - br.top) - body.clientHeight * 0.38) > 60) {
         body.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
       }
       return;
@@ -619,7 +746,7 @@
     const rect = el.getBoundingClientRect();
     const top = window.scrollY + rect.top;
     const target = top - window.innerHeight * 0.34;
-    if (Math.abs(top - (window.scrollY + window.innerHeight * 0.4)) > 60) {
+    if (force || Math.abs(top - (window.scrollY + window.innerHeight * 0.4)) > 60) {
       window.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
     }
   }
@@ -1298,13 +1425,9 @@
       openSheet('<h3>무료 AI 목소리 준비</h3>' +
         '<p class="hint">Supertonic 3 모델을 이 기기에 한 번만 받아 두면, 인터넷이나 크레딧 없이 한국어·영어·일본어 목소리를 만들어요.</p>' +
         '<div class="note">받을 양 <b>약 398MB</b> · Wi-Fi에서 받는 걸 권해요. 받아 둔 모델은 설정에서 지울 수 있어요.</div>' +
-        '<div class="row gap" style="margin-top:14px"><button class="btn primary grow" id="ondGo">받기</button><button class="btn ghost grow" id="ondNo">기기 목소리로 읽기</button></div>');
+        '<div class="row gap" style="margin-top:14px"><button class="btn primary grow" id="ondGo">받기</button><button class="btn ghost grow" id="ondNo">나중에</button></div>');
       $('ondGo').addEventListener('click', () => { closeSheet(); resolve(true); });
-      $('ondNo').addEventListener('click', () => {
-        closeSheet();
-        if (S.engine === 'ond') setEngine('dev', true);
-        resolve(false);
-      });
+      $('ondNo').addEventListener('click', () => { closeSheet(); resolve(false); });
     });
   }
   async function ondPrepare(ask) {
@@ -1325,6 +1448,7 @@
       OND.state = 'ready';
       OND.pct = 100;
       OND.loading = null;
+      OND.cache.clear();
       renderOndStatus();
       updatePlayUI();
       ondModelsCached().then((ok) => { OND.cachedOk = ok; renderOndStatus(); });
@@ -1350,7 +1474,7 @@
       else if (OND.state === 'ready') hint.textContent = '이 기기에서만 계산해요. 인터넷·크레딧 없이 44.1kHz 음성으로 읽어요.' + (OND.backend ? ' · ' + (OND.backend === 'webgpu' ? 'GPU' : 'CPU') : '') + (OND.cachedOk === false ? ' (저장 공간이 부족해 모델을 기기에 남기지 못했어요.)' : '') + (Number(S.ondSteps) === 4 ? '' : ' 휴대폰에서 소리가 끊기면 음질 단계를 빠름(4단계)으로 바꿔 보세요.');
       else if (OND.state === 'error') hint.textContent = '모델을 열지 못했어요: ' + OND.error;
       else if (OND.state === 'cached') hint.textContent = '모델을 받아 둔 상태예요 (약 398MB). 읽기를 시작하면 이 기기에서 바로 준비해요.';
-      else hint.textContent = '한 번만 모델(약 398MB)을 받으면 무료로 AI 목소리를 만들어요. 받지 않아도 기기 목소리로 읽을 수 있어요.';
+      else hint.textContent = '한 번만 모델(약 398MB)을 받으면 인터넷·크레딧 없이 AI 목소리로 읽어요.';
     }
     if (btn) btn.textContent = OND.state === 'ready' ? '모델 다시 준비' : (OND.state === 'cached' ? '지금 준비' : '모델 받기 (약 398MB)');
   }
@@ -1376,6 +1500,48 @@
   function stopOndAudio() {
     if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} OND.phraseAudio = null; }
   }
+
+  /* ── 오프라인 재청취 — 만든 문장 음성을 기기 캐시에 남겨, 다음에 모델·인터넷 없이도 바로 재생한다. */
+  const AUDIO_CACHE = 'saytext-audio-v1';
+  function audioKey(seg) {
+    if (!seg) return '';
+    const s = 'v1|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + '|' + seg.lang + '|' + seg.text;
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return location.origin + '/__saytext_audio/' + (h >>> 0).toString(36) + '-' + s.length.toString(36);
+  }
+  async function audioCacheOpen() {
+    try { return await caches.open(AUDIO_CACHE); } catch (e) { return null; }
+  }
+  async function audioCacheGet(url) {
+    const c = await audioCacheOpen();
+    if (!c) return null;
+    try {
+      const r = await c.match(url);
+      return r ? await r.arrayBuffer() : null;
+    } catch (e) { return null; }
+  }
+  async function audioCachePut(url, blob) {
+    const c = await audioCacheOpen();
+    if (!c || !blob) return;
+    try { await c.put(url, new Response(blob, { headers: { 'content-type': 'audio/wav' } })); } catch (e) {}
+  }
+  async function audioCacheCount() {
+    const c = await audioCacheOpen();
+    if (!c) return 0;
+    try { return (await c.keys()).length; } catch (e) { return 0; }
+  }
+  async function clearAudioCache() {
+    try { await caches.delete(AUDIO_CACHE); } catch (e) {}
+    updateAudioCacheInfo();
+  }
+  async function updateAudioCacheInfo() {
+    const el = $('audioCacheInfo');
+    if (!el) return;
+    const n = await audioCacheCount();
+    el.textContent = n ? '이 기기에 저장된 문장 음성 ' + n + '개 · 다시 들을 때 바로 재생해요.' : '이 기기에 저장된 음성이 없어요. 한 번 들은 문장은 다음에 바로 재생돼요.';
+  }
+
   function ondKey(i) {
     const seg = R.segs[i];
     if (!seg) return '';
@@ -1389,6 +1555,22 @@
     const seg = R.segs[i];
     ent = { i: i, buf: null, promise: null, failed: false, err: null, text: seg.text };
     ent.promise = (async () => {
+      const akey = audioKey(seg);
+      if (S.offlineCache !== false && akey) {
+        const hit = await audioCacheGet(akey);
+        if (hit && hit.byteLength > 44) {
+          const c0 = apCtx();
+          if (c0) {
+            try {
+              const b = await c0.decodeAudioData(hit.slice(0));
+              ent.buf = b;
+              ent.sr = b.sampleRate;
+              ent.fromCache = true;
+              return ent;
+            } catch (e) {}
+          }
+        }
+      }
       const res = await ondCall('speak', { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 4 });
       const pcm = new Float32Array(res.pcm);
       const sr = res.sr || 44100;
@@ -1400,6 +1582,9 @@
       }
       ent.pcm = pcm;
       ent.sr = sr;
+      if (S.offlineCache !== false && akey && pcm.length) {
+        try { audioCachePut(akey, pcmWav(pcm, sr)); } catch (e) {}
+      }
       return ent;
     })();
     ent.promise.catch((e) => {
@@ -1551,7 +1736,10 @@
     R.utt = null;
     updatePlayUI();
     saveDocPos();
-    if (finished) toast('끝까지 읽었어요');
+    if (finished) {
+      toast('끝까지 읽었어요');
+      setTimeout(() => { playNextQueued(); }, 600);
+    }
   }
   function jump(delta) {
     if (!R.doc) return;
@@ -1566,23 +1754,14 @@
     $('pCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length : '0 / 0';
     $('pRate').textContent = Number(S.rate).toFixed(2).replace(/0$/, '') + 'x';
     const pEng = $('pEngine');
-    if (pEng) {
-      const k = engineKind();
-      if (k === 'srv') pEng.textContent = AI.status || '서버 AI';
-      else if (k === 'ond') pEng.textContent = OND.status || (OND.ready ? '무료 AI' : '무료 AI 준비');
-      else pEng.textContent = '기기·Edge';
-    }
+    if (pEng) pEng.textContent = OND.status || '무료 AI';
     if ($('lbCount')) $('lbCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length + ' 문장' : '0 / 0 문장';
     if ($('lbPlayIco')) {
       $('lbPlayIco').textContent = R.playing ? (R.paused ? '▶' : '❚❚') : '▶';
       $('lbPlayTxt').textContent = R.playing && !R.paused ? '일시정지' : '재생';
     }
-    const badge = $('brandSub');
-    if (badge) {
-      badge.dataset.locked = R.doc ? '1' : '';
-      badge.textContent = R.doc ? (R.doc.title.length > 16 ? R.doc.title.slice(0, 16) + '…' : R.doc.title) : (allVoices.length ? '음성 ' + allVoices.length + '개 준비됨' : '읽어주는 앱');
-    }
     if (!R.doc) showPlayer(false);
+    renderQueueUI();
     void wasPlaying;
   }
   function showPlayer(on) {
@@ -1675,6 +1854,7 @@
     window.scrollTo({ top: 0 });
     if (name === 'lib') refreshLibrary();
     if (name === 'import') refreshRecent();
+    if (name === 'set') updateAudioCacheInfo();
   }
 
   /* ───────────── phrases ───────────── */
@@ -1769,7 +1949,7 @@
   }
 
   /* ───────────── 속도 / 엔진 전환 ───────────── */
-  const RATE_STEPS = [0.5, 0.7, 0.8, 0.9, 1, 1.2, 1.4, 1.5, 1.7, 2, 2.2, 2.5];
+  const RATE_STEPS = [0.5, 0.7, 0.8, 0.9, 1, 1.2, 1.4, 1.5, 1.7, 2, 2.2, 2.5, 3];
   function rateLabel() { return Number(S.rate).toFixed(2).replace(/0$/, '') + 'x'; }
   function renderLandRate() {
     const sel = $('lbRate');
@@ -1783,21 +1963,10 @@
   function renderLandVoice() {
     const sel = $('lbVoice');
     if (!sel) return;
-    const k = engineKind();
-    const lang = (R.segs[R.idx] && R.segs[R.idx].lang) || 'ko';
-    let html = '<optgroup label="무료 AI (기기 안) · 우선">' +
+    sel.innerHTML = '<optgroup label="무료 AI 목소리 (기기 안)">' +
       ST_STYLE_IDS.map((id) => '<option value="ond:' + id + '">' + esc(ST_STYLE_NAME[id]) + '</option>').join('') +
       '</optgroup>';
-    const devs = voicesFor(lang);
-    html += '<optgroup label="기기·Edge 목소리 (무료)"><option value="dev:">자동 선택 (' + esc(lang.toUpperCase()) + ')</option>' +
-      devs.map((v) => '<option value="dev:' + esc(v.voiceURI) + '">' + esc(v.name.replace(/^Microsoft /, '')) + ' · ' + esc(voiceTier(v)) + '</option>').join('') +
-      '</optgroup>';
-    html += '<optgroup label="서버 AI (크레딧)">' +
-      (AI_VOICES[readModel()] || []).map((v) => '<option value="srv:' + esc(v[0]) + '">' + esc(v[1].replace(/^[^ ]+ · /, '')) + '</option>').join('') +
-      '</optgroup>';
-    sel.innerHTML = html;
-    const autoDev = S.voices[lang] || '';
-    sel.value = k === 'ond' ? 'ond:' + S.ondVoice : (k === 'srv' ? 'srv:' + readVoice() : 'dev:' + autoDev);
+    sel.value = 'ond:' + S.ondVoice;
   }
   function applyRateToPlayers() {
     const r = clamp(S.rate, 0.25, 4);
@@ -1839,22 +2008,13 @@
     $('rateSheetClose').addEventListener('click', closeSheet);
   }
   function renderEngineUI() {
-    const k = engineKind();
     const chip = $('btnEngineChip');
-    if (chip) {
-      chip.textContent = k === 'ond' ? '🎧 무료 AI' : (k === 'srv' ? '🔊 서버 AI' : '📣 기기·Edge');
-      chip.classList.toggle('active', k !== 'dev');
-    }
-    qsa('#engineSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.engine === k));
-    if ($('ondRows')) $('ondRows').hidden = k !== 'ond';
-    if ($('devRows')) $('devRows').hidden = k !== 'dev';
-    if ($('srvRows')) $('srvRows').hidden = k !== 'srv';
-    if ($('engineHint')) $('engineHint').textContent = '서버 AI는 문장마다 서버에서 음성을 만들어 미리 준비해 이어 읽어요. 읽는 글이 중계 서버를 거치고 글자 수만큼 크레딧을 써요(짧은 문장 하나 대략 1원 안팎). 연결이 안 되면 목소리를 바꾸지 않고 잠시 멈추며 알려 줘요.';
+    if (chip) chip.textContent = '🎧 무료 AI · ' + (ST_STYLE_NAME[S.ondVoice] || S.ondVoice).replace(/^[A-Z]\d · /, '');
     renderOndControls();
     updatePlayUI();
   }
   function setEngine(eng, silent) {
-    S.engine = (eng === 'ond' || eng === 'srv') ? eng : 'dev';
+    S.engine = 'ond';
     AI.down = false;
     AI.error = '';
     OND.down = false;
@@ -1863,24 +2023,18 @@
     renderEngineUI();
     renderLandVoice();
     updatePlayUI();
-    if (!silent) {
-      const k = engineKind();
-      toast(k === 'srv' ? '서버 AI 목소리로 읽어요 (크레딧)' : (k === 'ond' ? '무료 AI 목소리로 읽어요 (기기 안)' : '기기·Edge 목소리로 읽어요 (무료)'));
-    }
+    if (!silent) toast('무료 AI 목소리로 읽어요 (기기 안)');
     if (R.doc && R.playing && !R.paused) {
       const at = R.idx;
       stopPlayback(false);
       speakAt(at);
-    } else if (R.doc && R.playing) {
-      stopPlayback(false);
-      warmCurrentVoice();
     } else {
       warmCurrentVoice();
     }
   }
   function warmCurrentVoice() {
     if (!R.doc || !R.segs || !R.segs.length) return;
-    if (engineKind() === 'ond' && (OND.state === 'ready' || OND.state === 'cached')) {
+    if (engineKind() === 'ond' && OND.state === 'ready') {
       const from = Math.max(0, R.idx || 0);
       for (let j = from; j <= Math.min(from + 2, R.segs.length - 1); j++) {
         ondEntry(j);
@@ -1896,33 +2050,16 @@
   function applyVoiceChoice(value) {
     if (!value) return;
     clearVoiceLock();
-    const lang = (R.segs[R.idx] && R.segs[R.idx].lang) || 'ko';
-    if (value.indexOf('ond:') === 0) {
-      const id = value.slice(4);
-      if (ST_STYLE_IDS.indexOf(id) < 0) return;
-      const changed = S.ondVoice !== id;
-      S.ondVoice = id;
-      saveSettings();
-      if (changed) clearOndAudioCache();
-      setEngine('ond', true);
-      toast('무료 AI · ' + (ST_STYLE_NAME[id] || id));
-      restartIfPlaying();
-    } else if (value.indexOf('srv:') === 0) {
-      S.readVoice = value.slice(4);
-      saveSettings();
-      clearAiCache();
-      setEngine('srv', true);
-      toast('서버 AI · ' + readVoice());
-      restartIfPlaying();
-    } else if (value.indexOf('dev:') === 0) {
-      const uri = value.slice(4);
-      if (uri) S.voices[lang] = uri; else delete S.voices[lang];
-      saveSettings();
-      renderVoiceRows();
-      setEngine('dev', true);
-      toast(uri ? '기기 목소리 · ' + ((allVoices.find((v) => v.voiceURI === uri) || {}).name || '선택') : '기기 목소리 자동 선택');
-      restartIfPlaying();
-    }
+    if (value.indexOf('ond:') !== 0) return;
+    const id = value.slice(4);
+    if (ST_STYLE_IDS.indexOf(id) < 0 || id === S.ondVoice) return;
+    S.ondVoice = id;
+    saveSettings();
+    clearOndAudioCache();
+    setEngine('ond', true);
+    renderLandVoice();
+    toast('무료 AI · ' + (ST_STYLE_NAME[id] || id));
+    restartIfPlaying();
   }
   function setOndVoice(id) {
     if (ST_STYLE_IDS.indexOf(id) < 0) return;
@@ -1944,40 +2081,23 @@
 
   /* ───────────── 목소리 바로 바꾸기 (읽기 화면) ───────────── */
   function openVoiceSheet() {
-    const k = engineKind();
-    const lang = (R.segs[R.idx] && R.segs[R.idx].lang) || 'ko';
-    let list = '';
     const row = (v, name, sub, on) => '<button class="vs-row' + (on ? ' on' : '') + '" data-v="' + esc(v) + '">' +
       '<span class="vs-name">' + esc(name) + '</span><span class="vs-sub">' + esc(sub) + '</span>' +
       '<span class="vs-ck">' + (on ? '✓' : '') + '</span></button>';
-    if (k === 'ond') {
-      list = '<div class="vs-group">무료 AI 목소리 (기기 안, 크레딧 0원)</div>' +
-        ST_STYLE_IDS.map((id) => row('ond:' + id, ST_STYLE_NAME[id], '한국어 · 영어 · 일본어', id === S.ondVoice)).join('');
-    } else if (k === 'srv') {
-      list = '<div class="vs-group">서버 AI 목소리 (크레딧 사용)</div>' +
-        (AI_VOICES[readModel()] || []).map((v) => row('srv:' + v[0], v[1], readModel(), v[0] === readVoice())).join('');
-    } else {
-      const devs = voicesFor(lang);
-      list = '<div class="vs-group">' + esc((LANGS[lang] || LANGS.ko).name) + ' 기기 목소리</div>' +
-        row('dev:', '자동 선택', '가장 자연스러운 목소리를 골라요', !S.voices[lang]) +
-        (devs.length ? devs.map((v) => row('dev:' + v.voiceURI, v.name.replace(/^Microsoft /, ''), (v.lang || '') + ' · ' + voiceTier(v), S.voices[lang] === v.voiceURI)).join('')
-          : '<p class="hint" style="margin:8px 2px">이 브라우저에서 기기 목소리를 찾지 못했어요. Edge나 기기 TTS 음성을 확인해 주세요.</p>');
-    }
-    const note = k === 'ond'
-      ? (OND.state === 'ready' ? '이 기기에서 바로 만들어요. 처음 문장은 몇 초 걸릴 수 있어요.' : (OND.state === 'loading' ? '모델 준비 중 ' + OND.pct + '%' : (OND.state === 'cached' ? '모델을 받아 뒀어요. 고르면 준비해서 읽어요.' : '모델(약 398MB)을 한 번 받아야 해요.')))
-      : (k === 'dev' ? '크레딧 0원. 목록에 자연 음성(Edge)이 있으면 그게 가장 좋아요.' : '글자 수만큼 크레딧을 써요. 연결이 안 되면 기기 목소리로 넘어가요.');
+    const list = '<div class="vs-group">무료 AI 목소리 · 기기 안에서 만들어요</div>' +
+      ST_STYLE_IDS.map((id) => row('ond:' + id, ST_STYLE_NAME[id], '한국어 · 영어 · 일본어', id === S.ondVoice)).join('');
+    const note = OND.state === 'ready'
+      ? '이 기기에서 바로 만들어요. 처음 문장은 몇 초 걸릴 수 있어요.'
+      : (OND.state === 'loading' ? '모델 준비 중 ' + OND.pct + '%'
+        : (OND.state === 'cached' ? '모델을 받아 뒀어요. 고르면 준비해서 읽어요.' : '모델(약 398MB)을 한 번 받아야 해요.'));
     openSheet('<h3>목소리</h3>' +
       '<div class="vs-list">' + list + '</div>' +
-      '<p class="hint" id="vsHint" style="margin-top:10px">' + esc(note) + '</p>' +
-      (k === 'ond' && OND.state !== 'ready' ? '<button class="btn primary grow" id="vsOndLoad" style="margin-top:8px">' + (OND.state === 'cached' ? '지금 준비' : '모델 받기 (약 398MB)') + '</button>' : '') +
+      '<p class="hint" style="margin-top:10px">' + esc(note) + '</p>' +
+      (OND.state !== 'ready' ? '<button class="btn primary grow" id="vsOndLoad" style="margin-top:8px">' + (OND.state === 'cached' ? '지금 준비' : '모델 받기 (약 398MB)') + '</button>' : '') +
       '<div class="row gap" style="margin-top:10px"><button class="btn ghost grow" id="vsMore">설정에서 자세히</button><button class="btn ghost grow" id="vsClose">닫기</button></div>');
     qsa('#sheetBody .vs-row').forEach((b) => b.addEventListener('click', () => {
       applyVoiceChoice(b.dataset.v);
       closeSheet();
-    }));
-    qsa('#vsSeg .seg-btn').forEach((b) => b.addEventListener('click', () => {
-      setEngine(b.dataset.engine, true);
-      openVoiceSheet();
     }));
     const more = $('vsMore');
     if (more) more.addEventListener('click', () => { closeSheet(); switchView('set'); renderEngineUI(); });
@@ -2023,6 +2143,125 @@
     }
   }
 
+  /* ───────────── 재생 대기열 ───────────── */
+  const Q_KEY = 'saytext.queue.v1';
+  let Q = { ids: [], at: 0 };
+  function loadQueue() {
+    try {
+      const q = JSON.parse(localStorage.getItem(Q_KEY) || 'null');
+      if (q && Array.isArray(q.ids)) Q = { ids: q.ids.filter((x) => typeof x === 'string'), at: Number(q.at) || 0 };
+    } catch (e) { Q = { ids: [], at: 0 }; }
+  }
+  function saveQueue() {
+    try { localStorage.setItem(Q_KEY, JSON.stringify(Q)); } catch (e) {}
+    renderQueueUI();
+  }
+  loadQueue();
+  function syncQueueWithDoc() {
+    if (!R.doc) return;
+    const i = Q.ids.indexOf(R.doc.id);
+    if (i >= 0 && Q.at !== i) { Q.at = i; saveQueue(); }
+    else renderQueueUI();
+  }
+  async function queueDocs() {
+    let items = [];
+    try { items = await idbAll('items'); } catch (e) { items = []; }
+    const map = {};
+    items.forEach((it) => { map[it.id] = it; });
+    const live = [];
+    Q.ids.forEach((id) => { if (map[id]) live.push(map[id]); });
+    if (live.length !== Q.ids.length) { Q.ids = live.map((it) => it.id); saveQueue(); }
+    return live;
+  }
+  async function queueAdd(id, silent) {
+    if (!id) return false;
+    if (Q.ids.indexOf(id) >= 0) { if (!silent) toast('이미 대기열에 있어요'); return false; }
+    Q.ids.push(id);
+    saveQueue();
+    if (!silent) toast('대기열에 추가했어요 · ' + Q.ids.length + '개');
+    return true;
+  }
+  async function queueAddCurrent() {
+    if (!R.doc) { toast('읽을 글을 먼저 열어 주세요'); return; }
+    if (!R.doc.saved) await saveToLibrary(true);
+    await queueAdd(R.doc.id);
+    openQueueSheet();
+  }
+  function queueRemove(id) {
+    const i = Q.ids.indexOf(id);
+    if (i >= 0) Q.ids.splice(i, 1);
+    if (Q.ids.length && Q.at >= Q.ids.length) Q.at = Q.ids.length - 1;
+    saveQueue();
+  }
+  async function queueNextDoc(id) {
+    const cur = R.doc ? Q.ids.indexOf(R.doc.id) : -1;
+    if (cur >= 0) Q.at = cur;
+    const at = Q.ids.indexOf(id);
+    if (at >= 0) Q.ids.splice(at, 1);
+    const pos = cur >= 0 ? Math.min(cur + 1, Q.ids.length) : 0;
+    Q.ids.splice(pos, 0, id);
+    saveQueue();
+    return pos;
+  }
+  async function playNextQueued() {
+    if (!R.doc) return false;
+    const i = Q.ids.indexOf(R.doc.id);
+    const nextId = i >= 0 ? Q.ids[i + 1] : Q.ids[0];
+    if (!nextId) { renderQueueUI(); return false; }
+    if (nextId === R.doc.id) return false;
+    const it = await idbGet('items', nextId);
+    if (!it) { queueRemove(nextId); return playNextQueued(); }
+    openDoc(it, { pos: it.pos || 0, autoplay: true });
+    toast('다음 문서 · ' + (it.title || ''), 2600);
+    return true;
+  }
+  async function queuePlayFrom(id) {
+    const it = await idbGet('items', id);
+    if (!it) { queueRemove(id); return; }
+    closeSheet();
+    openDoc(it, { pos: it.pos || 0, autoplay: true });
+  }
+  function renderQueueUI() {
+    const pill = $('pQueue');
+    if (!pill) return;
+    let remain = Q.ids.length;
+    if (R.doc) {
+      const i = Q.ids.indexOf(R.doc.id);
+      remain = i >= 0 ? Q.ids.length - i - 1 : Q.ids.length;
+    }
+    pill.hidden = remain <= 0;
+    pill.textContent = '다음 ' + remain;
+  }
+  async function openQueueSheet() {
+    const docs = await queueDocs();
+    const rows = docs.map((it, i) => {
+      const cur = R.doc && it.id === R.doc.id;
+      const played = Q.ids.indexOf(it.id) < Q.ids.indexOf(R.doc ? R.doc.id : '');
+      return '<div class="q-row' + (cur ? ' now' : '') + '">' +
+        '<button class="sheet-item q-go" data-go="' + esc(it.id) + '">' +
+        '<span class="si-ico">' + iconFor(it.type) + '</span>' +
+        '<span class="pk-body"><span class="pk-title">' + esc(it.title) + '</span>' +
+        '<span class="si-sub">' + (cur ? '지금 읽는 중' : (played ? '읽음' : '다음 순서')) + ' · ' + esc(typeName(it.type)) + '</span></span>' +
+        '</button>' +
+        '<button class="q-del" data-del="' + esc(it.id) + '" title="대기열에서 빼기">✕</button></div>';
+    }).join('');
+    openSheet('<h3>대기열</h3><p class="hint">한 문서가 끝나면 다음 문서로 이어 읽어요.</p>' +
+      (docs.length ? '<div class="sheet-list">' + rows + '</div>' : '<p class="hint" style="margin-top:12px">대기열이 비어 있어요. 보관함 항목에서 ⋯ → 대기열에 추가를 누르세요.</p>') +
+      '<div class="row gap" style="margin-top:12px">' +
+      (docs.length ? '<button class="btn ghost sm grow" id="qClear">대기열 비우기</button>' : '') +
+      '<button class="btn ghost sm grow" id="qClose">닫기</button></div>');
+    qsa('#sheetBody .q-go').forEach((b) => b.addEventListener('click', () => queuePlayFrom(b.dataset.go)));
+    qsa('#sheetBody .q-del').forEach((b) => b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      queueRemove(b.dataset.del);
+      openQueueSheet();
+    }));
+    const clr = $('qClear');
+    if (clr) clr.addEventListener('click', () => { Q = { ids: [], at: 0 }; saveQueue(); openQueueSheet(); });
+    const cl = $('qClose');
+    if (cl) cl.addEventListener('click', closeSheet);
+  }
+
   /* ───────────── save / last session ───────────── */
   let savePosTimer = null;
   function saveDocPos() {
@@ -2051,7 +2290,7 @@
           doc: {
             id: R.doc.id, title: R.doc.title, type: R.doc.type, source: R.doc.source,
             paras: R.doc.paras, chapters: R.doc.chapters,
-            createdAt: R.doc.createdAt, updatedAt: R.doc.updatedAt, fav: R.doc.fav
+            createdAt: R.doc.createdAt, updatedAt: R.doc.updatedAt, fav: R.doc.fav, tags: R.doc.tags || []
           },
           pos: R.idx
         });
@@ -2059,14 +2298,21 @@
     }, 1200);
   }
   async function saveDocToLibrary(doc) {
+    let prev = null;
+    if (doc.id && !String(doc.id).startsWith('doc-')) {
+      try { prev = await idbGet('items', doc.id); } catch (e) { prev = null; }
+    }
     const item = {
       id: doc.id && !String(doc.id).startsWith('doc-') ? doc.id : 'item-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
       title: doc.title || '제목 없음', type: doc.type || 'text', source: doc.source || '',
       paras: doc.paras || [], chapters: doc.chapters || [],
-      createdAt: doc.createdAt || Date.now(), updatedAt: Date.now(), fav: !!doc.fav, pos: doc.pos || 0
+      createdAt: doc.createdAt || Date.now(), updatedAt: Date.now(),
+      fav: !!doc.fav, pos: doc.pos || 0,
+      tags: (doc.tags && doc.tags.length ? doc.tags : ((prev && prev.tags) || []))
     };
     await idbPut('items', item);
     doc.id = item.id;
+    doc.tags = item.tags;
     doc.saved = true;
     return item;
   }
@@ -2100,19 +2346,53 @@
   function typeName(t) { return { text: '텍스트', doc: '문서', ocr: '사진', web: '웹', stt: '녹음' }[t] || '글'; }
 
   let libCache = [];
+  const LIB = { q: '', type: 'all', fav: false, sort: 'recent', tag: '' };
+
+  function libTagList(items) {
+    const out = [];
+    items.forEach((it) => (it.tags || []).forEach((t) => { if (out.indexOf(t) < 0) out.push(t); }));
+    return out;
+  }
+  function renderLibFilterChips() {
+    qsa('#libChips .chip').forEach((c) => {
+      const f = c.dataset.f;
+      c.classList.toggle('active', f === 'fav' ? LIB.fav : LIB.type === f);
+    });
+    const box = $('libTags');
+    if (!box) return;
+    const tags = libTagList(libCache);
+    box.hidden = !tags.length;
+    box.innerHTML = '<button class="chip' + (LIB.tag ? '' : ' active') + '" data-tag="">태그 전체</button>' +
+      tags.map((t) => '<button class="chip' + (LIB.tag === t ? ' active' : '') + '" data-tag="' + esc(t) + '">#' + esc(t) + '</button>').join('');
+    qsa('#libTags .chip').forEach((c) => c.addEventListener('click', () => {
+      LIB.tag = c.dataset.tag || '';
+      refreshLibrary();
+    }));
+  }
+  function sortLib(items) {
+    const arr = items.slice();
+    if (LIB.sort === 'title') arr.sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'ko'));
+    else if (LIB.sort === 'old') arr.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+    else if (LIB.sort === 'progress') arr.sort((a, b) => (b.pos || 0) - (a.pos || 0) || (b.updatedAt || 0) - (a.updatedAt || 0));
+    else arr.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return arr;
+  }
   async function refreshLibrary() {
     const list = $('libList');
     try { libCache = await idbAll('items'); } catch (e) { libCache = []; }
-    libCache.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    const q = ($('libSearch').value || '').trim().toLowerCase();
-    const f = $('libFilter').value;
+    const q = (($('libSearch') && $('libSearch').value) || '').trim().toLowerCase();
+    LIB.q = q;
     let items = libCache.filter((it) => {
-      if (f !== 'all' && it.type !== f) return false;
+      if (LIB.fav && !it.fav) return false;
+      if (LIB.type !== 'all' && it.type !== LIB.type) return false;
+      if (LIB.tag && (it.tags || []).indexOf(LIB.tag) < 0) return false;
       if (!q) return true;
       if ((it.title || '').toLowerCase().indexOf(q) >= 0) return true;
       const text = (it.paras || []).map((p) => p.text).join(' ').toLowerCase();
       return text.indexOf(q) >= 0;
     });
+    items = sortLib(items);
+    renderLibFilterChips();
     list.innerHTML = '';
     $('libEmpty').hidden = items.length > 0;
     items.forEach((it) => {
@@ -2120,35 +2400,95 @@
       div.className = 'lib-item';
       const total = (it.paras || []).length;
       const pct = total ? Math.min(100, Math.round(((it.pos || 0) / Math.max(1, total)) * 100)) : 0;
+      const tags = it.tags || [];
       div.innerHTML =
         '<span class="li-icon">' + iconFor(it.type) + '</span>' +
         '<div class="li-body"><div class="li-title">' + esc(it.title) + '</div>' +
+        (tags.length ? '<div class="li-tags">' + tags.map((t) => '<span>#' + esc(t) + '</span>').join('') + '</div>' : '') +
         '<div class="li-sub">' + fmtDate(it.updatedAt) + ' · ' + esc(typeName(it.type)) + (it.pos ? ' · ' + (it.pos + 1) + '번째 문장' : '') + '</div>' +
         '<div class="li-prog"><i style="width:' + pct + '%"></i></div></div>' +
-        '<div class="li-actions"><button class="li-star ' + (it.fav ? 'on' : '') + '">' + (it.fav ? '★' : '☆') + '</button><button class="li-star li-del" title="지우기">✕</button></div>';
-      div.querySelector('.li-star:not(.li-del)').addEventListener('click', async (e) => {
+        '<div class="li-actions"><button class="li-star ' + (it.fav ? 'on' : '') + '" title="즐겨찾기">' + (it.fav ? '★' : '☆') + '</button><button class="li-more" title="더보기">⋯</button></div>';
+      div.querySelector('.li-star').addEventListener('click', async (e) => {
         e.stopPropagation();
         it.fav = !it.fav;
         it.updatedAt = Date.now();
         await idbPut('items', it);
         refreshLibrary();
       });
-      div.querySelector('.li-del').addEventListener('click', (e) => {
+      div.querySelector('.li-more').addEventListener('click', (e) => {
         e.stopPropagation();
+        openLibItemSheet(it);
+      });
+      div.addEventListener('click', () => openFromItem(it));
+      list.appendChild(div);
+    });
+  }
+
+  function openLibItemSheet(it) {
+    const inQ = Q.ids.indexOf(it.id) >= 0;
+    const tags = it.tags || [];
+    openSheet('<h3>' + esc(it.title) + '</h3>' +
+      '<p class="hint">' + esc(typeName(it.type)) + ' · ' + fmtDate(it.updatedAt) + (tags.length ? ' · ' + tags.map((t) => '#' + esc(t)).join(' ') : '') + '</p>' +
+      '<div class="sheet-list">' +
+      '<button class="sheet-item" data-a="play"><span class="si-ico">▶</span><span>지금 읽기</span></button>' +
+      '<button class="sheet-item" data-a="queue"><span class="si-ico">＋</span><span>대기열에 추가</span>' + (inQ ? '<span class="si-state">있음</span>' : '') + '</button>' +
+      '<button class="sheet-item" data-a="next"><span class="si-ico">⏭</span><span>다음으로 재생</span></button>' +
+      '<button class="sheet-item" data-a="fav"><span class="si-ico">' + (it.fav ? '★' : '☆') + '</span><span>' + (it.fav ? '즐겨찾기 해제' : '즐겨찾기') + '</span></button>' +
+      '<button class="sheet-item" data-a="tag"><span class="si-ico">🏷</span><span>태그 편집</span></button>' +
+      '<hr>' +
+      '<button class="sheet-item danger" data-a="del"><span class="si-ico">✕</span><span>보관함에서 지우기</span></button>' +
+      '</div>');
+    qsa('#sheetBody .sheet-item').forEach((b) => b.addEventListener('click', async () => {
+      const a = b.dataset.a;
+      if (a === 'play') { closeSheet(); openFromItem(it, { autoplay: true }); }
+      else if (a === 'queue') { closeSheet(); await queueAdd(it.id); }
+      else if (a === 'next') { closeSheet(); await queueNextDoc(it.id); openFromItem(it, { autoplay: true }); toast('대기열 다음으로 재생해요', 2200); }
+      else if (a === 'fav') {
+        it.fav = !it.fav;
+        it.updatedAt = Date.now();
+        await idbPut('items', it);
+        closeSheet();
+        toast(it.fav ? '즐겨찾기에 넣었어요' : '즐겨찾기 해제');
+        refreshLibrary();
+      } else if (a === 'tag') openTagSheet(it);
+      else if (a === 'del') {
         openSheet('<h3>보관함에서 지우기</h3><p class="hint">' + esc(it.title) + '</p>' +
           '<div class="row gap" style="margin-top:14px"><button class="btn danger grow" id="liDelOk">지우기</button><button class="btn ghost grow" id="liDelNo">취소</button></div>');
         $('liDelOk').addEventListener('click', async () => {
           await idbDel('items', it.id);
           const last = await idbGet('meta', 'last');
           if (last && last.doc && last.doc.id === it.id) await idbDel('meta', 'last');
+          queueRemove(it.id);
           closeSheet();
           refreshLibrary();
           toast('지웠어요');
         });
         $('liDelNo').addEventListener('click', closeSheet);
-      });
-      div.addEventListener('click', () => openFromItem(it));
-      list.appendChild(div);
+      }
+    }));
+  }
+
+  function openTagSheet(it) {
+    const all = libTagList(libCache);
+    openSheet('<h3>태그</h3><p class="hint">쉼표로 구분해 여러 개 넣을 수 있어요. 예) 논문, 시험, 3장</p>' +
+      '<input id="tagInput" class="text-input single" style="margin-top:10px" value="' + esc((it.tags || []).join(', ')) + '" placeholder="태그">' +
+      (all.length ? '<div class="chip-row" style="margin-top:10px">' + all.map((t) => '<button class="chip" data-add="' + esc(t) + '">#' + esc(t) + '</button>').join('') + '</div>' : '') +
+      '<div class="row gap" style="margin-top:12px"><button class="btn primary grow" id="tagOk">저장</button><button class="btn ghost grow" id="tagNo">취소</button></div>');
+    $('tagInput').focus();
+    qsa('#sheetBody .chip').forEach((b) => b.addEventListener('click', () => {
+      const inp = $('tagInput');
+      const cur = inp.value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+      if (cur.indexOf(b.dataset.add) < 0) cur.push(b.dataset.add);
+      inp.value = cur.join(', ');
+    }));
+    $('tagNo').addEventListener('click', closeSheet);
+    $('tagOk').addEventListener('click', async () => {
+      const v = $('tagInput').value.split(/[,\n]+/).map((s) => s.trim().replace(/^#/, '')).filter(Boolean);
+      it.tags = v.slice(0, 12);
+      await idbPut('items', it);
+      closeSheet();
+      toast(v.length ? '태그를 저장했어요' : '태그를 지웠어요');
+      refreshLibrary();
     });
   }
   function openFromItem(it, opts) {
@@ -2166,13 +2506,16 @@
     const curId = R.doc ? R.doc.id : '';
     const rows = items.map((it) => {
       const cur = it.id === curId;
-      return '<button class="sheet-item pk-row" data-id="' + esc(it.id) + '">' +
+      const inQ = Q.ids.indexOf(it.id) >= 0;
+      return '<div class="q-row">' +
+        '<button class="sheet-item pk-row q-go" data-id="' + esc(it.id) + '">' +
         '<span class="si-ico">' + iconFor(it.type) + '</span>' +
         '<span class="pk-body"><span class="pk-title">' + esc(it.title) + '</span>' +
         '<span class="si-sub">' + fmtDate(it.updatedAt) + ' · ' + esc(typeName(it.type)) + (it.pos ? ' · ' + (it.pos + 1) + '번째 문장' : '') + '</span></span>' +
-        '<span class="pk-go">' + (cur ? '읽는 중' : '▶') + '</span></button>';
+        '<span class="pk-go">' + (cur ? '읽는 중' : '▶') + '</span></button>' +
+        '<button class="q-del pk-add" data-add="' + esc(it.id) + '" title="대기열에 추가">' + (inQ ? '✓' : '＋') + '</button></div>';
     }).join('');
-    openSheet('<h3>파일 목록</h3><p class="hint">고르면 바로 읽어요.</p>' +
+    openSheet('<h3>보관함</h3><p class="hint">고르면 바로 읽어요. ＋는 대기열에 추가해요.</p>' +
       (items.length ? '<div class="sheet-list pk-list">' + rows + '</div>' : '<p class="hint" style="margin-top:10px">보관함이 비어 있어요. 가져오기에서 문서를 넣어 보세요.</p>') +
       '<div class="row gap" style="margin-top:12px"><button class="btn ghost grow" id="pkImport">＋ 파일 가져오기</button><button class="btn ghost grow" id="pkClose">닫기</button></div>');
     $('pkClose').addEventListener('click', closeSheet);
@@ -2182,6 +2525,11 @@
       if (!it) return;
       closeSheet();
       openFromItem(it, { autoplay: true });
+    }));
+    qsa('#sheetBody .pk-add').forEach((b) => b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await queueAdd(b.dataset.add);
+      b.textContent = '✓';
     }));
   }
 
@@ -2755,16 +3103,50 @@
     return ocrWorker;
   }
   const ocrPages = [];
+  function updateOcrCount() {
+    const el = $('ocrCount');
+    if (el) el.textContent = ocrPages.length ? ocrPages.length + '장' : '';
+  }
+  function loadImageEl(src) {
+    return new Promise((res, rej) => {
+      const im = new Image();
+      im.onload = () => res(im);
+      im.onerror = rej;
+      im.src = src;
+    });
+  }
+  async function ocrBlobFor(pg) {
+    if (!pg.rot) return pg.file;
+    const im = await loadImageEl(pg.url);
+    const rad = (pg.rot * Math.PI) / 180;
+    const swap = pg.rot % 180 === 90;
+    const cv = document.createElement('canvas');
+    cv.width = swap ? im.naturalHeight : im.naturalWidth;
+    cv.height = swap ? im.naturalWidth : im.naturalHeight;
+    const ctx = cv.getContext('2d');
+    ctx.translate(cv.width / 2, cv.height / 2);
+    ctx.rotate(rad);
+    ctx.drawImage(im, -im.naturalWidth / 2, -im.naturalHeight / 2);
+    return await new Promise((res) => cv.toBlob((b) => res(b || pg.file), 'image/jpeg', 0.92));
+  }
   function renderOcrList() {
     const box = $('ocrList');
     box.innerHTML = '';
     $('ocrActions').hidden = ocrPages.length === 0;
+    updateOcrCount();
     ocrPages.forEach((pg, i) => {
+      const rot = pg.rot || 0;
       const div = document.createElement('div');
       div.className = 'ocr-item';
-      div.innerHTML = '<img src="' + pg.url + '" alt=""><div class="oi-body"><div class="oi-name">' +
-        esc(pg.name) + '</div><div class="oi-status">' + esc(pg.status || '대기') + '</div></div>' +
-        '<div class="oi-btns"><button data-a="up">↑</button><button data-a="down">↓</button><button data-a="del">✕</button></div>';
+      div.innerHTML = '<div class="oi-thumb"><img src="' + pg.url + '" alt="" style="transform:rotate(' + rot + 'deg) scale(' + (rot % 180 === 90 ? 1.32 : 1) + ')"></div>' +
+        '<div class="oi-body"><div class="oi-name">' + esc(pg.name) + '</div><div class="oi-status">' + esc(pg.status || '대기') + (rot ? ' · ' + rot + '°' : '') + '</div></div>' +
+        '<div class="oi-btns"><button data-a="rot" title="90도 돌리기">⟳</button><button data-a="up" title="위로">↑</button><button data-a="down" title="아래로">↓</button><button data-a="del" title="빼기">✕</button></div>';
+      div.querySelector('[data-a="rot"]').addEventListener('click', () => {
+        pg.rot = ((pg.rot || 0) + 90) % 360;
+        pg.status = '대기';
+        pg.text = '';
+        renderOcrList();
+      });
       div.querySelector('[data-a="up"]').addEventListener('click', () => { if (i > 0) { const t = ocrPages[i - 1]; ocrPages[i - 1] = ocrPages[i]; ocrPages[i] = t; renderOcrList(); } });
       div.querySelector('[data-a="down"]').addEventListener('click', () => { if (i < ocrPages.length - 1) { const t = ocrPages[i + 1]; ocrPages[i + 1] = ocrPages[i]; ocrPages[i] = t; renderOcrList(); } });
       div.querySelector('[data-a="del"]').addEventListener('click', () => { URL.revokeObjectURL(pg.url); ocrPages.splice(i, 1); renderOcrList(); });
@@ -2774,7 +3156,7 @@
   function addOcrFiles(files) {
     Array.prototype.slice.call(files).forEach((f) => {
       if (!/^image\//.test(f.type)) return;
-      ocrPages.push({ file: f, url: URL.createObjectURL(f), name: f.name || '사진', status: '대기', text: '' });
+      ocrPages.push({ file: f, url: URL.createObjectURL(f), name: f.name || '사진', status: '대기', text: '', rot: 0 });
     });
     renderOcrList();
   }
@@ -2789,7 +3171,8 @@
         pg.status = '인식 중…';
         renderOcrList();
         worker.__cb = (p) => progressUI('ocr', true, (i + 1) + '/' + ocrPages.length + '번째 사진 인식 중… ' + Math.round((p || 0) * 100) + '%', Math.round(((i + p) / ocrPages.length) * 100));
-        const { data } = await worker.recognize(pg.file);
+        const input = await ocrBlobFor(pg);
+        const { data } = await worker.recognize(input);
         pg.text = data.text || '';
         pg.status = pg.text.trim() ? '완료 (' + pg.text.trim().length + '자)' : '글자를 못 찾음';
         renderOcrList();
@@ -2965,6 +3348,132 @@
     $('recStatus').textContent = '정지됨';
   }
 
+  /* ───────────── 읽기 화면 도구 ───────────── */
+  function toggleFocus(force) {
+    R.focus = typeof force === 'boolean' ? force : !R.focus;
+    S.focus = R.focus;
+    saveSettings();
+    const body = $('readerBody');
+    if (body) body.classList.toggle('focus-mode', R.focus);
+    const sw = $('setFocus');
+    if (sw) sw.checked = R.focus;
+  }
+  function editCurrentDoc() {
+    if (!R.doc) return;
+    stopPlayback(false);
+    $('textInput').value = R.doc.paras.map((p) => p.text).join('\n');
+    $('charCount').textContent = nf($('textInput').value.length) + '자';
+    $('langDetect').textContent = langLabel($('textInput').value);
+    setMode('edit');
+  }
+  function applySkipChange() {
+    saveSettings();
+    if (!R.doc) return;
+    const at = R.idx;
+    R.segs = buildSegments(R.doc.paras);
+    R.segEls = new Array(R.segs.length);
+    R.renderedParas = 0;
+    R.idx = clamp(at, 0, Math.max(0, R.segs.length - 1));
+    renderReaderBody();
+    const meta = $('docMeta');
+    if (meta) meta.textContent = docMetaLine();
+    updateChapterNav();
+    updatePlayUI();
+    updateReadProgress();
+    JUMP.hold = false;
+    if (R.playing && !R.paused) { stopPlayback(false); speakAt(R.idx); }
+    else warmCurrentVoice();
+  }
+  function openFilterSheet() {
+    const chk = (v) => (v ? ' checked' : '');
+    openSheet('<h3>읽기 필터</h3><p class="hint">논문·교재에서 본문만 들려줘요. 바꾸면 지금 글에 바로 적용돼요.</p>' +
+      '<label class="switch-row" style="margin-top:10px"><span><b>읽기 필터 사용</b></span><input type="checkbox" id="fltOn" class="switch"' + chk(S.skipJunk) + '></label>' +
+      '<div class="skip-opts">' +
+      '<label class="switch-row"><span>괄호 안 글자 ( … ) [ … ]</span><input type="checkbox" id="fltParen" class="switch"' + chk(S.skipParens !== false) + '></label>' +
+      '<label class="switch-row"><span>인터넷 주소 (http…)</span><input type="checkbox" id="fltUrl" class="switch"' + chk(S.skipUrls !== false) + '></label>' +
+      '<label class="switch-row"><span>숫자만 있는 줄·각주</span><input type="checkbox" id="fltNum" class="switch"' + chk(S.skipNumLines !== false) + '></label>' +
+      '</div>' +
+      '<p class="hint" style="margin-top:8px">건너뛴 부분은 본문에 흐리게 보여요.</p>' +
+      '<div class="row gap" style="margin-top:12px"><button class="btn ghost grow" id="fltClose">닫기</button></div>');
+    const sync = () => {
+      S.skipJunk = $('fltOn').checked;
+      S.skipParens = $('fltParen').checked;
+      S.skipUrls = $('fltUrl').checked;
+      S.skipNumLines = $('fltNum').checked;
+      const sw = $('setSkipJunk'); if (sw) sw.checked = S.skipJunk;
+      const p1 = $('setSkipParens'); if (p1) p1.checked = S.skipParens;
+      const p2 = $('setSkipUrls'); if (p2) p2.checked = S.skipUrls;
+      const p3 = $('setSkipNums'); if (p3) p3.checked = S.skipNumLines;
+      applySkipChange();
+    };
+    ['fltOn', 'fltParen', 'fltUrl', 'fltNum'].forEach((id) => { const el = $(id); if (el) el.addEventListener('change', sync); });
+    $('fltClose').addEventListener('click', closeSheet);
+  }
+  function openRenameSheet() {
+    if (!R.doc) return;
+    openSheet('<h3>제목 바꾸기</h3><input id="tTitle" class="text-input single" style="margin-top:8px" value="' + esc(R.doc.title) + '">' +
+      '<div class="row gap" style="margin-top:10px"><button class="btn primary grow" id="tOk">저장</button><button class="btn ghost grow" id="tNo">취소</button></div>');
+    $('tTitle').focus();
+    $('tOk').addEventListener('click', async () => {
+      R.doc.title = $('tTitle').value.trim() || R.doc.title;
+      $('docTitle').textContent = R.doc.title;
+      updatePlayUI();
+      await saveToLibrary(true);
+      closeSheet();
+    });
+    $('tNo').addEventListener('click', closeSheet);
+  }
+  function openMoreSheet() {
+    const item = (act, ico, label, state, cls) => '<button class="sheet-item' + (cls ? ' ' + cls : '') + '" data-act="' + act + '">' +
+      '<span class="si-ico">' + ico + '</span><span>' + label + '</span>' +
+      (state != null ? '<span class="si-state">' + state + '</span>' : '') + '</button>';
+    openSheet('<h3>더보기</h3><div class="sheet-list">' +
+      item('filter', '⧗', '읽기 필터', S.skipJunk ? '켜짐' : '꺼짐') +
+      item('focus', '◎', '포커스 뷰', R.focus ? '켜짐' : '꺼짐') +
+      item('edit', '✎', '글로 고쳐 쓰기', null) +
+      '<hr>' +
+      item('queue', '☰', '대기열', Q.ids.length + '개') +
+      item('qadd', '＋', '이 글을 대기열에 추가', null) +
+      '<hr>' +
+      item('ondwav', '🎁', '이 글 WAV로 저장', '무료') +
+      item('ondsent', '🔉', '지금 문장만 저장', '무료') +
+      item('mp3', '🎧', '서버 음성 MP3로 저장', '고급') +
+      '<hr>' +
+      item('rename', '✏', '제목 바꾸기', null) +
+      item('copy', '⧉', '글 전체 복사', null) +
+      item('txt', '⬇', 'TXT 파일로 저장', null) +
+      item('save', '☆', '보관함에 저장', null) +
+      '<hr>' +
+      item('sleep', '⏱', '취침 타이머', null) +
+      item('close', '✕', '읽기 닫기', null, 'danger') +
+      '</div>');
+    qsa('#sheetBody .sheet-item').forEach((b) => b.addEventListener('click', async () => {
+      const act = b.dataset.act;
+      if (act === 'rename') { openRenameSheet(); return; }
+      closeSheet();
+      if (act === 'filter') openFilterSheet();
+      else if (act === 'focus') { toggleFocus(); toast(R.focus ? '포커스 뷰 켜짐' : '포커스 뷰 꺼짐'); }
+      else if (act === 'edit') editCurrentDoc();
+      else if (act === 'queue') openQueueSheet();
+      else if (act === 'qadd') queueAddCurrent();
+      else if (act === 'ondwav') exportOndWav('all');
+      else if (act === 'ondsent') exportOndWav('sentence');
+      else if (act === 'mp3') exportAudio('mp3', 'all');
+      else if (act === 'copy') { try { await navigator.clipboard.writeText(R.doc.paras.map((p) => p.text).join('\n')); toast('복사했어요'); } catch (e) { toast('복사 실패'); } }
+      else if (act === 'txt') downloadText(R.doc.paras.map((p) => p.text).join('\n\n'), (R.doc.title || 'saytext') + '.txt');
+      else if (act === 'save') saveToLibrary();
+      else if (act === 'sleep') { $('pSleep').click(); }
+      else if (act === 'close') {
+        stopPlayback(false);
+        R.doc = null;
+        showPlayer(false);
+        setMode('edit');
+        updatePlayUI();
+        const jb = $('jumpNow'); if (jb) jb.hidden = true;
+      }
+    }));
+  }
+
   /* ───────────── init wiring ───────────── */
   function init() {
     applyTheme();
@@ -3031,22 +3540,6 @@
     });
 
     // reader toolbar
-    $('btnFocus').addEventListener('click', () => {
-      R.focus = !R.focus;
-      S.focus = R.focus;
-      saveSettings();
-      $('readerBody').classList.toggle('focus-mode', R.focus);
-      $('btnFocus').style.color = R.focus ? 'var(--accent)' : '';
-      toast(R.focus ? '포커스 뷰 켜짐' : '포커스 뷰 꺼짐');
-    });
-    $('btnFocus').style.color = R.focus ? 'var(--accent)' : '';
-    $('btnEditText').addEventListener('click', () => {
-      if (R.doc) $('textInput').value = R.doc.paras.map((p) => p.text).join('\n');
-      $('charCount').textContent = nf($('textInput').value.length) + '자';
-      $('langDetect').textContent = langLabel($('textInput').value);
-      setMode('edit');
-      stopPlayback(false);
-    });
     $('btnSaveToLib').addEventListener('click', async () => {
       if (!R.doc) return;
       if (R.doc.fav) {
@@ -3095,54 +3588,20 @@
     });
 
     // more sheet
-    $('btnMore').addEventListener('click', () => {
-      openSheet('<h3>더보기</h3><div class="sheet-list">' +
-        '<button class="sheet-item" data-act="mp3"><span class="si-ico">🎧</span><span>이 글 전체 MP3로 저장 (서버)</span></button>' +
-        '<button class="sheet-item" data-act="wav"><span class="si-ico">💾</span><span>이 글 전체 WAV로 저장 (서버)</span></button>' +
-        '<button class="sheet-item" data-act="ondwav"><span class="si-ico">🎁</span><span>무료 AI로 이 글 WAV 저장 (온디바이스)</span></button>' +
-        '<button class="sheet-item" data-act="ondsent"><span class="si-ico">🔉</span><span>지금 문장만 음성 저장</span></button>' +
-        '<hr>' +
-        '<button class="sheet-item" data-act="rename"><span class="si-ico">✎</span><span>제목 바꾸기</span></button>' +
-        '<button class="sheet-item" data-act="copy"><span class="si-ico">⧉</span><span>글 전체 복사</span></button>' +
-        '<button class="sheet-item" data-act="txt"><span class="si-ico">⬇</span><span>TXT 파일로 저장</span></button>' +
-        '<button class="sheet-item" data-act="save"><span class="si-ico">☆</span><span>보관함에 저장</span></button>' +
-        '<hr>' +
-        '<button class="sheet-item" data-act="sleep"><span class="si-ico">⏱</span><span>취침 타이머</span></button>' +
-        '<button class="sheet-item danger" data-act="close"><span class="si-ico">✕</span><span>읽기 닫기</span></button>' +
-        '</div>');
-      qsa('#sheetBody .sheet-item').forEach((b) => b.addEventListener('click', async () => {
-        const act = b.dataset.act;
-        closeSheet();
-        if (act === 'mp3') exportAudio('mp3', 'all');
-        else if (act === 'wav') exportAudio('wav', 'all');
-        else if (act === 'ondwav') exportOndWav('all');
-        else if (act === 'ondsent') exportOndWav('sentence');
-        else if (act === 'sentence') exportAudio('mp3', 'sentence');
-        else if (act === 'copy') { try { await navigator.clipboard.writeText(R.doc.paras.map((p) => p.text).join('\n')); toast('복사했어요'); } catch (e) { toast('복사 실패'); } }
-        else if (act === 'txt') downloadText(R.doc.paras.map((p) => p.text).join('\n\n'), (R.doc.title || 'saytext') + '.txt');
-        else if (act === 'save') saveToLibrary();
-        else if (act === 'sleep') { $('pSleep').click(); }
-        else if (act === 'rename') {
-          openSheet('<h3>제목 바꾸기</h3><input id="tTitle" class="text-input single" style="margin-top:8px" value="' + esc(R.doc.title) + '">' +
-            '<div class="row gap" style="margin-top:10px"><button class="btn primary grow" id="tOk">저장</button><button class="btn ghost" id="tNo">취소</button></div>');
-          $('tTitle').focus();
-          $('tOk').addEventListener('click', async () => {
-            R.doc.title = $('tTitle').value.trim() || R.doc.title;
-            $('docTitle').textContent = R.doc.title;
-            updatePlayUI();
-            await saveToLibrary(true);
-            closeSheet();
-          });
-          $('tNo').addEventListener('click', closeSheet);
-        } else if (act === 'close') {
-          stopPlayback(false);
-          R.doc = null;
-          showPlayer(false);
-          setMode('edit');
-          updatePlayUI();
-        }
-      }));
-    });
+    $('btnMore').addEventListener('click', openMoreSheet);
+
+    // 지금 문장으로 돌아가기 · 대기열
+    if ($('jumpNow')) $('jumpNow').addEventListener('click', jumpToCurrent);
+    const onUserScroll = () => {
+      if (!R.doc) return;
+      if (Date.now() - JUMP.lastAuto < 650) return;
+      JUMP.hold = true;
+      updateJumpBtn();
+    };
+    window.addEventListener('scroll', onUserScroll, { passive: true });
+    if ($('readerBody')) $('readerBody').addEventListener('scroll', onUserScroll, { passive: true });
+    if ($('pQueue')) $('pQueue').addEventListener('click', openQueueSheet);
+    renderQueueUI();
 
     // import: doc (여러 파일 한 번에)
     $('fileDoc').addEventListener('change', (e) => {
@@ -3215,10 +3674,15 @@
     });
 
     // library
-    $('libSearch').addEventListener('input', refreshLibrary);
-    $('libFilter').addEventListener('change', refreshLibrary);
+    if ($('libSearch')) $('libSearch').addEventListener('input', refreshLibrary);
+    if ($('libSort')) $('libSort').addEventListener('change', (e) => { LIB.sort = e.target.value; refreshLibrary(); });
+    qsa('#libChips .chip').forEach((c) => c.addEventListener('click', () => {
+      const f = c.dataset.f;
+      if (f === 'fav') { LIB.fav = !LIB.fav; }
+      else { LIB.type = f; LIB.fav = false; }
+      refreshLibrary();
+    }));
 
-    // settings
     // settings: 속도
     $('rateRange').addEventListener('input', (e) => {
       S.rate = Number(e.target.value);
@@ -3231,90 +3695,62 @@
       else applyRateToPlayers();
       toast('읽기 속도 ' + rateLabel());
     });
-    $('pitchRange').addEventListener('input', (e) => { S.pitch = Number(e.target.value); $('pitchVal').textContent = S.pitch.toFixed(2); });
-    $('pitchRange').addEventListener('change', saveSettings);
     $('rateRange').value = S.rate;
     $('rateVal').textContent = Number(S.rate).toFixed(2).replace(/0$/, '') + 'x';
-    $('pitchRange').value = S.pitch;
-    $('pitchVal').textContent = Number(S.pitch).toFixed(2);
     $('setFocus').checked = !!S.focus;
     $('setAutoScroll').checked = !!S.autoScroll;
     $('setWordHL').checked = !!S.wordHL;
     $('fontRange').value = S.fontSize;
-    $('setFocus').addEventListener('change', (e) => { S.focus = e.target.checked; R.focus = S.focus; saveSettings(); $('readerBody').classList.toggle('focus-mode', S.focus); $('btnFocus').style.color = S.focus ? 'var(--accent)' : ''; });
-    $('setAutoScroll').addEventListener('change', (e) => { S.autoScroll = e.target.checked; saveSettings(); });
-    $('setWordHL').addEventListener('change', (e) => { S.wordHL = e.target.checked; saveSettings(); });
-    $('fontRange').addEventListener('input', (e) => { S.fontSize = Number(e.target.value); applyFont(); });
-    $('fontRange').addEventListener('change', saveSettings);
+    if ($('setFocus')) $('setFocus').addEventListener('change', (e) => { toggleFocus(e.target.checked); });
+    if ($('setAutoScroll')) $('setAutoScroll').addEventListener('change', (e) => { S.autoScroll = e.target.checked; saveSettings(); });
+    if ($('setWordHL')) $('setWordHL').addEventListener('change', (e) => { S.wordHL = e.target.checked; saveSettings(); });
+    if ($('fontRange')) {
+      $('fontRange').addEventListener('input', (e) => { S.fontSize = Number(e.target.value); applyFont(); });
+      $('fontRange').addEventListener('change', saveSettings);
+    }
     qsa('#sleepRow .chip').forEach((c) => c.addEventListener('click', () => setSleep(Number(c.dataset.min))));
     qsa('#sleepRow .chip').forEach((c) => c.classList.toggle('active', c.dataset.min === '0'));
-    $('btnTestVoice').addEventListener('click', () => speakPhrase('안녕하세요. 지금 목소리로 읽고 있어요. Hello, this is a test.'));
-    $('btnPreviewAi').addEventListener('click', previewAiVoice);
 
-    // 온디바이스 무료 AI 설정
-    renderOndControls();
-    ondModelsCached().then((ok) => {
-      if (ok && OND.state === 'idle') { OND.state = 'cached'; renderOndStatus(); }
-    });
-    if ($('setOndVoice')) $('setOndVoice').addEventListener('change', (e) => setOndVoice(e.target.value));
-    if ($('setOndSteps')) $('setOndSteps').addEventListener('change', (e) => {
-      S.ondSteps = Number(e.target.value) === 4 ? 4 : 8;
-      saveSettings();
-      clearOndAudioCache();
-      toast('음질 단계 ' + S.ondSteps + '단계');
-      if (engineKind() === 'ond') restartIfPlaying();
-    });
-    if ($('setOndGpu')) $('setOndGpu').addEventListener('change', (e) => {
-      S.ondGpu = e.target.checked;
-      saveSettings();
-      toast(S.ondGpu ? '다음에 모델을 열 때 GPU를 먼저 시도해요' : 'CPU로 계산해요');
-    });
-    if ($('btnOndLoad')) $('btnOndLoad').addEventListener('click', async () => {
-      try { await ondPrepare(true); toast('무료 AI 준비 완료'); } catch (e) { toast('모델을 열지 못했어요: ' + ((e && e.message) || '오류'), 3600); }
-    });
-    if ($('btnOndClear')) $('btnOndClear').addEventListener('click', async () => {
-      await ondClearModels();
-      toast('받아 둔 모델을 지웠어요 (약 398MB 확보)');
-    });
-    if ($('btnOndPreview')) $('btnOndPreview').addEventListener('click', () => {
-      if (engineKind() !== 'ond') setEngine('ond', true);
-      speakPhrase('안녕하세요. 이 목소리로 책을 읽어 드릴게요. 오늘은 날씨가 좋네요.');
+    // 읽기 필터
+    const setSkipUI = () => {
+      const on = !!S.skipJunk;
+      if ($('setSkipJunk')) $('setSkipJunk').checked = on;
+      if ($('setSkipParens')) $('setSkipParens').checked = S.skipParens !== false;
+      if ($('setSkipUrls')) $('setSkipUrls').checked = S.skipUrls !== false;
+      if ($('setSkipNums')) $('setSkipNums').checked = S.skipNumLines !== false;
+      const box = $('skipOpts');
+      if (box) box.style.opacity = on ? '1' : '.45';
+    };
+    setSkipUI();
+    const onSkipToggle = () => {
+      S.skipJunk = $('setSkipJunk').checked;
+      S.skipParens = $('setSkipParens').checked;
+      S.skipUrls = $('setSkipUrls').checked;
+      S.skipNumLines = $('setSkipNums').checked;
+      setSkipUI();
+      applySkipChange();
+      toast(S.skipJunk ? '읽기 필터 켜짐' : '읽기 필터 꺼짐');
+    };
+    ['setSkipJunk', 'setSkipParens', 'setSkipUrls', 'setSkipNums'].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener('change', onSkipToggle);
     });
 
-    // 읽기 목소리 엔진 · 속도 버튼
-    renderEngineUI();
-    renderReadModelOptions();
-    renderLandVoice();
-    renderLandRate();
-    $('lbPlay').addEventListener('click', togglePlay);
-    $('lbPrev').addEventListener('click', () => jump(-1));
-    $('lbNext').addEventListener('click', () => jump(1));
-    $('lbRate').addEventListener('change', (e) => setRate(Number(e.target.value)));
-    $('lbVoice').addEventListener('change', (e) => {
-      applyVoiceChoice(e.target.value);
-      renderLandVoice();
+    // 오프라인 재청취
+    if ($('setOffline')) {
+      $('setOffline').checked = S.offlineCache !== false;
+      $('setOffline').addEventListener('change', (e) => {
+        S.offlineCache = e.target.checked;
+        saveSettings();
+        toast(S.offlineCache ? '들은 문장 음성을 기기에 저장해요' : '음성을 저장하지 않아요');
+      });
+    }
+    if ($('btnClearAudio')) $('btnClearAudio').addEventListener('click', async () => {
+      await clearAudioCache();
+      toast('저장된 음성을 지웠어요');
     });
-    $('btnEngineChip').addEventListener('click', openVoiceSheet);
-    $('pEngine').addEventListener('click', openVoiceSheet);
-    qsa('#engineSeg .seg-btn').forEach((b) => b.addEventListener('click', () => setEngine(b.dataset.engine)));
-    $('pRate').addEventListener('click', openRateSheet);
-    $('btnFilePicker').addEventListener('click', openFilePicker);
-    $('setReadModel').addEventListener('change', (e) => {
-      S.readModel = e.target.value;
-      if ((AI_VOICES[S.readModel] || []).map((v) => v[0]).indexOf(S.readVoice) < 0) S.readVoice = defaultReadVoiceFor(S.readModel);
-      saveSettings();
-      clearVoiceLock();
-      renderReadModelOptions();
-      clearAiCache();
-      if (R.playing) { const at = R.idx; stopPlayback(false); speakAt(at); }
-    });
-    $('setReadVoice').addEventListener('change', (e) => {
-      S.readVoice = e.target.value;
-      saveSettings();
-      clearVoiceLock();
-      clearAiCache();
-      if (R.playing) { const at = R.idx; stopPlayback(false); speakAt(at); }
-    });
+    if ($('btnSetWav')) $('btnSetWav').addEventListener('click', () => { switchView('read'); exportOndWav('all'); });
+    updateAudioCacheInfo();
 
     // tts settings
     $('setTtsModel').value = S.tts.model;
@@ -3433,8 +3869,16 @@
         gapsMs: apGaps()
       },
       voiceLock: Object.keys(R.voiceLock || {}).map((k) => k + '=' + ((R.voiceLock[k] && R.voiceLock[k].name) || '기본')),
+      skip: { on: !!S.skipJunk, parens: S.skipParens !== false, urls: S.skipUrls !== false, nums: S.skipNumLines !== false },
+      queue: { ids: Q.ids.slice(), at: Q.at },
+      jump: { hold: JUMP.hold },
+      rateMax: 3,
+      paras: R.doc ? R.doc.paras.length : 0,
+      rendered: R.renderedParas,
       segs: R.segs.slice(0, 12).map((s) => s.lang + '|' + s.text.slice(0, 24))
     });
+    window.__saytextFilterParts = (text) => filterParts(String(text || ''));
+    window.__saytextDemo = (text, title) => openDoc({ title: title || '시험 글', type: 'text', paras: textToParas(String(text || '')) }, { autoplay: false });
     window.__saytextPipeProbe = () => ({
       active: AP.active,
       state: AP.ctx ? AP.ctx.state : 'none',
@@ -3545,12 +3989,13 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.2.0</dd>' +
-      '<dt>읽기 목소리</dt><dd>' + (engineKind() === 'srv' ? '서버 AI' : (engineKind() === 'ond' ? '무료 AI (기기 안)' : '기기·Edge 목소리')) + '</dd>' +
-      '<dt>음성 읽기</dt><dd>' + (hasSynth ? '지원 (' + allVoices.length + '개)' : '미지원') + '</dd>' +
+      '<dt>버전</dt><dd>1.3.0 (v32)</dd>' +
+      '<dt>읽기 목소리</dt><dd>무료 AI (기기 안)</dd>' +
+      '<dt>모델</dt><dd>' + (OND.ready ? '준비됨' : (OND.state === 'cached' ? '받아 둠' : '받지 않음')) + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
       '<dt>저장 공간</dt><dd>기기 내부(IndexedDB)</dd>' +
       '<dt>서버</dt><dd>정적 페이지 · 계정 없음</dd>';
+    void hasSynth;
   }
 
   function downloadText(text, filename) {
