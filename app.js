@@ -421,6 +421,20 @@
     push(buf);
     return out;
   }
+  /* 읽기 단위: 문단 안의 짧은 문장들을 최대 READ_UNIT자까지 하나로 묶어 한 번에 이어 읽는다.
+     (너무 길게 묶으면 휴대폰에서 첫 소리까지 오래 걸리고 생성 제한 시간에 걸려서 200자로 맞춤) */
+  const READ_UNIT = 200;
+  function readUnits(text) {
+    const sents = splitSentences(text);
+    const out = [];
+    let buf = '';
+    sents.forEach((t) => {
+      if (buf && (buf.length + 1 + t.length) > READ_UNIT) { out.push(buf); buf = t; }
+      else buf = buf ? buf + ' ' + t : t;
+    });
+    if (buf) out.push(buf);
+    return out;
+  }
   function splitAll(text) {
     // 문단 단위로 나눠 문장 배열을 평평하게 반환
     return String(text || '').split(/\n+/).reduce((acc, line) => acc.concat(splitSentences(line)), []);
@@ -527,7 +541,7 @@
       R.paraParts[pi] = parts;
       const txt = readText(p.text);
       if (!txt) { R.paraCum[pi + 1] = segs.length; return; }
-      splitSentences(txt).forEach((s) => segs.push({ pi: pi, text: s, lang: detectLang(s) }));
+      readUnits(txt).forEach((s) => segs.push({ pi: pi, text: s, lang: detectLang(s) }));
       R.paraCum[pi + 1] = segs.length;
     });
     return segs;
@@ -610,7 +624,7 @@
       if (!txt) continue;
       const el = document.createElement('p');
       if (p.isHeading) el.className = 'ch-title';
-      splitSentences(txt).forEach((s) => {
+      readUnits(txt).forEach((s) => {
         const i = segPtr++;
         const span = document.createElement('span');
         span.className = 's';
@@ -1292,10 +1306,10 @@
       try {
         if (!sessions.vector_estimator) throw new Error('모델이 아직 준비되지 않았어요');
         var style = await loadStyle(voice, styleData);
-        var maxLen = (lang === 'ko' || lang === 'ja') ? 65 : 180;
+        var maxLen = (lang === 'ko' || lang === 'ja') ? 120 : 300;
         var pieces = chunkText(text, maxLen);
         var sr = cfg.ae.sample_rate;
-        var gap = Math.floor(0.1 * sr / speed);
+        var gap = 0; /* 조각 사이 강제 무음 없음 */
         var total = 0;
         var parts = [];
         for (var p = 0; p < pieces.length; p++) {
