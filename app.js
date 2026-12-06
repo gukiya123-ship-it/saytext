@@ -100,7 +100,7 @@
     readModel: DEFAULT_READ_MODEL,
     readVoice: DEFAULT_READ_VOICE[DEFAULT_READ_MODEL],
     ondVoice: 'M1',
-    ondSteps: 8,
+    ondSteps: 4,
     ondGpu: false,
     tts: DEFAULT_TTS,
     phrases: [
@@ -131,7 +131,9 @@
     if (s.engine === 'device') s.engine = 'dev';
     if (['srv', 'dev', 'ond'].indexOf(s.engine) < 0) s.engine = 'dev';
     if (ST_STYLE_IDS.indexOf(s.ondVoice) < 0) s.ondVoice = 'M1';
-    if (Number(s.ondSteps) !== 4) s.ondSteps = 8;
+    /* 음질 단계 기본값을 8 → 4(빠름)로 바꿨다. 한 번만 옮기고, 그 뒤에는 사용자가 고른 값을 지킨다. */
+    if (!raw || raw.ondStepsVer !== 2) { s.ondSteps = 4; s.ondStepsVer = 2; }
+    else if (Number(s.ondSteps) !== 4) s.ondSteps = 8;
     s.ondGpu = !!s.ondGpu;
     if (!AI_VOICES[s.readModel]) s.readModel = DEFAULT_READ_MODEL;
     const allowed = (AI_VOICES[s.readModel] || []).map((v) => v[0]);
@@ -334,6 +336,7 @@
         const code = sel.dataset.lang;
         if (sel.value) S.voices[code] = sel.value; else delete S.voices[code];
         saveSettings();
+        clearVoiceLock();
         renderLandVoice();
       });
     });
@@ -440,6 +443,7 @@
     stopEveryAudio();
     speakId++;
     stopWordPacing();
+    clearVoiceLock();
     R.playing = false;
     R.paused = false;
     AI.down = false;
@@ -599,6 +603,18 @@
     }, 140);
   }
   function scrollToEl(el) {
+    const body = $('readerBody');
+    // 가로보기처럼 본문 상자가 직접 스크롤되면 그 상자를 움직인다
+    if (body && body.scrollHeight > body.clientHeight + 4 && getComputedStyle(body).overflowY === 'auto') {
+      const r = el.getBoundingClientRect();
+      const br = body.getBoundingClientRect();
+      const top = body.scrollTop + (r.top - br.top);
+      const target = top - body.clientHeight * 0.32;
+      if (Math.abs((r.top - br.top) - body.clientHeight * 0.38) > 60) {
+        body.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+      }
+      return;
+    }
     const rect = el.getBoundingClientRect();
     const top = window.scrollY + rect.top;
     const target = top - window.innerHeight * 0.34;
@@ -615,11 +631,36 @@
   /* ───────────── playback ───────────── */
   function speechOK() { return 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window; }
 
-  /* 사람 목소리 엔진 (서버 TTS를 문장별로 받아 <audio>로 이어 읽기) */
-  const AI_PREFETCH = 2;
-  const AI_CACHE_MAX = 10;
+  /* 목소리 잠금 — 읽는 동안 목소리가 바뀌지 않게, 고른 목소리를 한 번 정하고 문서 끝까지 쓴다.
+     안드로이드 크롬은 음성 목록을 늦게 채우기 때문에 문장마다 다시 고르면 문장 중간에 목소리가 바뀐다. */
+  function clearVoiceLock() { R.voiceLock = Object.create(null); }
+  function lockedVoice(lang) {
+    if (!R.voiceLock) R.voiceLock = Object.create(null);
+    let v = R.voiceLock[lang];
+    if (!v) {
+      v = pickVoice(lang);
+      if (v) R.voiceLock[lang] = v;
+    }
+    return v || null;
+  }
+  /* 읽기 시작 전에 이 문서에 나오는 언어의 목소리를 한 번에 정해 둔다.
+     음성 목록이 늦게 도착하면 앞 문장과 뒤 문장의 목소리가 달라지기 때문이다. */
+  function primeVoiceLock() {
+    if (!('speechSynthesis' in window)) return;
+    if (!allVoices.length) {
+      try {
+        const v = window.speechSynthesis.getVoices();
+        if (v && v.length) { allVoices = v.slice(); renderVoiceRows(); }
+      } catch (e) {}
+    }
+    const langs = {};
+    R.segs.forEach((s) => { langs[s.lang] = 1; });
+    Object.keys(langs).forEach((l) => lockedVoice(l));
+  }
+
+  /* 사람 목소리 엔진 (서버 TTS를 문장별로 받아 이어 읽기) */
+  const AI_CACHE_MAX = 14;
   const AI = {
-    audio: null,
     cache: new Map(),
     down: false,
     status: '',
@@ -627,6 +668,192 @@
     error: '',
     phraseAudio: null
   };
+
+  /* ── 끊김 없는 이어 읽기 — 다음 문장을 Web Audio에 미리 예약해 문장 사이 공백을 없앤다.
+     문장마다 <audio>를 새로 만들어 재생하면 그 시작 지연이 그대로 공백이 된다. */
+  const AP = {
+    ctx: null, gain: null, active: false, gen: 0,
+    sources: [], timeline: [], schedIdx: -1, chainStart: 0, startOffset: 0,
+    tick: null, playingIdx: -1, fillingGen: -1, rateApplied: 0
+  };
+  let apEntryHook = null;
+
+  function apCtx() {
+    if (AP.ctx) return AP.ctx;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try {
+      AP.ctx = new AC();
+      AP.gain = AP.ctx.createGain();
+      AP.gain.gain.value = 1;
+      AP.gain.connect(AP.ctx.destination);
+    } catch (e) { AP.ctx = null; }
+    return AP.ctx;
+  }
+  async function apDecode(buf) {
+    const ctx = apCtx();
+    if (!ctx) return null;
+    try {
+      return await new Promise((res, rej) => { ctx.decodeAudioData(buf.slice(0), res, rej); });
+    } catch (e) { return null; }
+  }
+  function apTrim() {
+    const ctx = AP.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    if (AP.timeline.length > 24) AP.timeline = AP.timeline.filter((s) => s.end > t - 2);
+    if (AP.sources.length > 24) AP.sources = AP.sources.filter((s) => s.end > t - 2);
+  }
+  function apStop() {
+    AP.gen++;
+    AP.active = false;
+    AP.schedIdx = -1;
+    AP.playingIdx = -1;
+    AP.startOffset = 0;
+    AP.timeline.length = 0;
+    AP.sources.forEach((s) => {
+      try { s.src.stop(0); } catch (e) {}
+      try { s.src.disconnect(); } catch (e) {}
+    });
+    AP.sources.length = 0;
+    if (AP.tick) { clearInterval(AP.tick); AP.tick = null; }
+  }
+  function apGaps() {
+    const out = [];
+    for (let k = 1; k < AP.timeline.length; k++) {
+      out.push(Math.round((AP.timeline[k].start - AP.timeline[k - 1].end) * 1000));
+    }
+    return out;
+  }
+  async function apFill(gen) {
+    if (AP.fillingGen === gen) return;
+    AP.fillingGen = gen;
+    try {
+      while (gen === AP.gen) {
+        const i = AP.schedIdx;
+        if (i < 0 || i >= R.segs.length) break;
+        const ctx = AP.ctx;
+        if (!ctx) break;
+        if (AP.timeline.length && AP.chainStart - ctx.currentTime > 8) break;
+        const ent = apEntry(i);
+        if (!ent) break;
+        if (!ent.buf) {
+          if (ent.failed) { apFail(i, ent.err); return; }
+          try { await ent.promise; } catch (e) {}
+          if (gen !== AP.gen) return;
+          if (!ent.buf) { apFail(i, ent.err); return; }
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = ent.buf;
+        const rate = clamp(S.rate, 0.25, 4);
+        AP.rateApplied = rate;
+        src.playbackRate.value = rate;
+        src.connect(AP.gain);
+        const offset = AP.startOffset > 0 ? Math.min(AP.startOffset, Math.max(0, ent.buf.duration - 0.05)) : 0;
+        AP.startOffset = 0;
+        const start = Math.max(AP.chainStart, ctx.currentTime + 0.02);
+        try { src.start(start, offset); } catch (e) { break; }
+        const dur = Math.max(0.05, (ent.buf.duration - offset) / rate);
+        const item = { src: src, i: i, start: start, end: start + dur, rate: rate };
+        AP.sources.push(item);
+        AP.timeline.push(item);
+        AP.chainStart = item.end;
+        AP.schedIdx = i + 1;
+        aiPrefetch(i);
+        apTrim();
+      }
+    } finally {
+      if (AP.fillingGen === gen) AP.fillingGen = -1;
+    }
+  }
+  function apFail(i, err) {
+    const label = engineKind() === 'ond' ? '무료 AI' : '서버 AI';
+    const detail = err && err.message ? ' (' + err.message + ')' : '';
+    stopPlayback(false);
+    toast(label + ' 음성을 만들지 못해 멈췄어요. 잠시 뒤 다시 재생해 주세요.' + detail, 4400);
+  }
+  function apTickStart(gen) {
+    if (AP.tick) { clearInterval(AP.tick); AP.tick = null; }
+    AP.tick = setInterval(() => {
+      if (gen !== AP.gen || !AP.ctx) return;
+      const t = AP.ctx.currentTime;
+      let cur = null;
+      for (let k = AP.timeline.length - 1; k >= 0; k--) {
+        if (AP.timeline[k].start <= t + 0.006) { cur = AP.timeline[k]; break; }
+      }
+      if (cur && cur.i !== AP.playingIdx) {
+        AP.playingIdx = cur.i;
+        R.idx = cur.i;
+        ensureRendered(cur.i);
+        highlight(cur.i, -1);
+        saveDocPos();
+      }
+      const last = AP.timeline[AP.timeline.length - 1];
+      if (last && AP.schedIdx >= R.segs.length && t > last.end + 0.15) { stopPlayback(true); return; }
+      /* 예약된 음성이 얼마 안 남았으면 다음 문장을 이어서 예약한다 */
+      if (AP.schedIdx < R.segs.length && AP.chainStart - t < 6) apFill(gen);
+      if (!AP.timeline.length && R.playing && !R.paused) {
+        if (engineKind() === 'ond') setOndStatus(OND.ready ? '만드는 중…' : '모델 준비…');
+        else setAiStatus('만드는 중…');
+      } else if (AP.timeline.length) {
+        if (engineKind() === 'ond' && OND.status) setOndStatus('');
+        else if (engineKind() === 'srv' && AI.status) setAiStatus('');
+      }
+    }, 90);
+  }
+  async function apPlay(i, opts) {
+    const ctx = apCtx();
+    if (!ctx) return false;
+    try {
+      if (ctx.state !== 'running') await ctx.resume();
+    } catch (e) {}
+    if (ctx.state !== 'running') {
+      await new Promise((r) => setTimeout(r, 160));
+      try { await ctx.resume(); } catch (e) {}
+    }
+    if (ctx.state !== 'running') return false;
+    apStop();
+    const gen = AP.gen;
+    AP.active = true;
+    AP.chainStart = ctx.currentTime + 0.08;
+    AP.schedIdx = i;
+    AP.startOffset = (opts && opts.offset) || 0;
+    AP.playingIdx = -1;
+    apTickStart(gen);
+    apFill(gen);
+    return true;
+  }
+  function apPause() {
+    const ctx = AP.ctx;
+    if (ctx && ctx.state === 'running') { const p = ctx.suspend(); if (p && p.catch) p.catch(() => {}); }
+  }
+  function apResume() {
+    const ctx = AP.ctx;
+    if (ctx && ctx.state === 'suspended') { const p = ctx.resume(); if (p && p.catch) p.catch(() => {}); }
+  }
+  function apRateChange() {
+    if (!AP.active || !AP.ctx) return;
+    const ctx = AP.ctx;
+    const t = ctx.currentTime;
+    let cur = null;
+    for (let k = AP.timeline.length - 1; k >= 0; k--) {
+      if (AP.timeline[k].start <= t) { cur = AP.timeline[k]; break; }
+    }
+    const wasPaused = R.paused;
+    const i = cur ? cur.i : R.idx;
+    const offset = cur ? Math.max(0, (t - cur.start) * cur.rate) : 0;
+    apPlay(i, { offset: offset }).then(() => {
+      if (wasPaused) { apPause(); R.paused = true; updatePlayUI(); }
+    });
+  }
+  function apEntry(i) {
+    if (apEntryHook) return apEntryHook(i);
+    return engineKind() === 'ond' ? ondEntry(i) : aiEntry(i);
+  }
+  function aiPrefetch(from) {
+    if (engineKind() === 'dev') return;
+    for (let j = from + 1; j <= Math.min(from + 3, R.segs.length - 1); j++) apEntry(j);
+  }
 
   function aiKey(i) {
     const seg = R.segs[i];
@@ -638,156 +865,89 @@
     el.onended = null; el.onerror = null; el.ontimeupdate = null; el.onplay = null; el.onpause = null;
   }
   function stopAiAudio() {
-    const el = AI.audio;
-    AI.audio = null;
     AI.status = '';
-    if (!el) return;
-    detachAudio(el);
-    try { el.pause(); } catch (e) {}
+    if (AI.phraseAudio) { detachAudio(AI.phraseAudio); try { AI.phraseAudio.pause(); } catch (e) {} AI.phraseAudio = null; }
   }
-  function trimAiCache(preserveKey) {
-    if (AI.cache.size <= AI_CACHE_MAX) return;
-    const curText = R.segs[R.idx] ? R.segs[R.idx].text : '';
-    const nextText = R.segs[R.idx + 1] ? R.segs[R.idx + 1].text : '';
-    AI.cache.forEach((ent, key) => {
-      if (AI.cache.size <= AI_CACHE_MAX) return;
-      if (key === preserveKey) return;
-      if (ent && (ent.el === AI.audio || ent.text === curText || ent.text === nextText)) return;
-      if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} }
-      AI.cache.delete(key);
+  function trimEngineCache(cache, max) {
+    if (cache.size <= max) return;
+    const keep = AP.playingIdx >= 0 ? AP.playingIdx : R.idx;
+    cache.forEach((ent, key) => {
+      if (cache.size <= max) return;
+      if (ent && typeof ent.i === 'number' && Math.abs(ent.i - keep) <= 4) return;
+      cache.delete(key);
     });
   }
   function aiEntry(i) {
     const key = aiKey(i);
-    if (!key) return { url: '', el: null, promise: null, failed: true, text: '' };
+    if (!key) return { i: i, buf: null, promise: null, failed: true, err: null, text: '' };
     let ent = AI.cache.get(key);
     if (ent) return ent;
     const seg = R.segs[i];
     const model = readModel();
     const voice = readVoice();
-    ent = { url: '', el: null, promise: null, failed: false, text: seg.text };
+    ent = { i: i, buf: null, promise: null, failed: false, err: null, text: seg.text, ab: null, blobType: '' };
     ent.promise = (async () => {
       const blob = await serverTts(seg.text, (route) => { AI.route = route; }, model, voice);
+      const ab = await blob.arrayBuffer();
       const isWav = /gemini|wav/i.test(model) || /wav/i.test(blob.type || '');
-      const typed = new Blob([await blob.arrayBuffer()], { type: isWav ? 'audio/wav' : 'audio/mpeg' });
-      const url = URL.createObjectURL(typed);
-      const el = document.createElement('audio');
-      el.preload = 'auto';
-      el.src = url;
-      el.load();
-      ent.url = url;
-      ent.el = el;
+      ent.ab = ab;
+      ent.blobType = isWav ? 'audio/wav' : 'audio/mpeg';
+      ent.buf = await apDecode(ab);
+      if (!ent.buf) throw new Error('오디오를 해석하지 못했어요');
       return ent;
     })();
     ent.promise.catch((e) => {
       ent.failed = true;
+      ent.err = e;
       AI.error = (e && e.message) || '음성 생성 실패';
     });
     AI.cache.set(key, ent);
-    trimAiCache(key);
+    trimEngineCache(AI.cache, AI_CACHE_MAX);
     return ent;
-  }
-  function prefetchAi(from, count) {
-    if (engineKind() !== 'srv' || AI.down) return;
-    for (let k = 1; k <= (count || AI_PREFETCH); k++) {
-      const j = from + k;
-      if (j >= R.segs.length) break;
-      aiEntry(j);
-    }
-    trimAiCache(aiKey(from));
   }
   function setAiStatus(text) {
     AI.status = text || '';
     if (engineKind() === 'srv') updatePlayUI();
   }
-  function startAiAudio(ent, i, my) {
-    const el = ent && ent.el;
-    if (!el) { aiFallback(i); return; }
-    stopEveryAudio();
-    AI.audio = el;
-    AI.status = '';
-    try { el.currentTime = 0; } catch (e) {}
-    el.playbackRate = clamp(S.rate, 0.25, 4);
-    el.onended = () => {
-      if (my !== speakId) return;
-      if (R.paused) return;
-      advanceAi(i, my);
-    };
-    el.onerror = () => {
-      if (my !== speakId) return;
-      aiFallback(i, '음성을 재생하지 못해 기기 목소리로 읽어요');
-    };
-    el.ontimeupdate = () => {
-      if (my !== speakId) return;
-      const segEl = R.segEls[i];
-      const d = el.duration;
-      if (!segEl || !S.wordHL || !d || !isFinite(d)) return;
-      const p = clamp(el.currentTime / d, 0, 1);
-      markWordEl(segEl, Math.floor(p * (R.segs[i].text || '').length));
-    };
-    el.onplay = () => {
-      if (my !== speakId) return;
-      R.playing = true; R.paused = false;
-      setAiStatus('');
-      updatePlayUI();
-    };
-    el.onpause = () => {
-      if (my !== speakId) return;
-      if (el.ended) return;
-      R.paused = true;
-      updatePlayUI();
-    };
-    const pr = el.play();
-    if (pr && pr.catch) pr.catch(() => { if (my === speakId) aiFallback(i, '소리를 켜 주세요'); });
-    prefetchAi(i, AI_PREFETCH);
-    updatePlayUI();
-    saveDocPos();
-  }
-  function advanceAi(i, my) {
-    if (my !== speakId) return;
-    const n = i + 1;
-    if (n >= R.segs.length) { stopPlayback(true); return; }
-    R.idx = n;
-    ensureRendered(n);
-    highlight(n, -1);
-    const ent = aiEntry(n);
-    if (ent.url && ent.el) startAiAudio(ent, n, my);
-    else speakAiAt(n);
-  }
-  function aiFallback(i, msg) {
-    AI.down = true;
-    stopAiAudio();
-    toast(msg || '사람 목소리를 불러오지 못해 기기 목소리로 읽어요', 3200);
-    setAiStatus('');
-    updatePlayUI();
-    if (speechOK()) speakDeviceAt(i);
-    else { R.playing = false; updatePlayUI(); }
-  }
-  async function speakAiAt(i) {
+  function speakAiAt(i) { return speakEngineAt(i); }
+  /* 서버 AI·무료 AI 공통 재생기 — 엔진만 다르고 예약·표시·오류 처리는 같다. */
+  async function speakEngineAt(i) {
     if (!R.doc || !R.segs.length) return;
     if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
-    if (!String(S.tts.key || '').trim()) {
-      AI.down = true;
-      toast('서버 음성 키가 없어 기기 목소리로 읽어요');
-      speakDeviceAt(i);
+    const k = engineKind();
+    if (k === 'srv' && !String(S.tts.key || '').trim()) {
+      toast('서버 음성 키가 없어요. 설정에서 키를 넣거나 목소리를 기기·Edge로 바꿔 주세요.', 3800);
+      R.playing = false; updatePlayUI();
       return;
     }
-    const my = ++speakId;
     R.idx = i;
     ensureRendered(i);
     highlight(i, -1);
     R.playing = true;
     R.paused = false;
-    stopEveryAudio();
-    setAiStatus('준비…');
+    const my = ++speakId;
+    if (k === 'ond') setOndStatus(OND.ready ? '준비…' : '모델 준비…');
+    else setAiStatus('준비…');
     updatePlayUI();
-    const ent = aiEntry(i);
-    if (!ent.url) {
-      try { await ent.promise; } catch (e) {}
+    if (k === 'ond' && !OND.ready) {
+      try { await ondPrepare(true); } catch (e) {
+        if (my !== speakId) return;
+        toast('무료 AI 모델을 열지 못했어요. 설정에서 모델을 다시 받아 주세요.', 3800);
+        R.playing = false; updatePlayUI();
+        return;
+      }
+      if (my !== speakId) return;
+      if (!OND.ready) { R.playing = false; updatePlayUI(); return; }
     }
+    const ok = await apPlay(i);
     if (my !== speakId) return;
-    if (!ent.url || !ent.el) { aiFallback(i); return; }
-    startAiAudio(ent, i, my);
+    if (!ok) {
+      R.playing = false; updatePlayUI();
+      toast('소리를 켜 주세요. 재생을 한 번 더 눌러 주세요.', 3000);
+      return;
+    }
+    updatePlayUI();
+    saveDocPos();
   }
   function engineKind() { return (S.engine === 'srv' || S.engine === 'ond') ? S.engine : 'dev'; }
   function engineLabel() {
@@ -796,9 +956,8 @@
   }
   function speakAt(i) {
     const k = engineKind();
-    if (k === 'srv' && !AI.down) return speakAiAt(i);
-    if (k === 'ond') return speakOndAt(i);
-    return speakDeviceAt(i);
+    if (k === 'dev') return speakDeviceAt(i);
+    return speakEngineAt(i);
   }
 
   /* ───────────── 무료 AI (온디바이스 · Supertonic 3) ───────────── */
@@ -987,7 +1146,7 @@
 
   const OND = {
     worker: null, ready: false, state: 'idle', pct: 0, phase: '', backend: '', error: '',
-    loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 6,
+    loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 8,
     status: '', down: false, step: null, phraseAudio: null
   };
 
@@ -1006,7 +1165,12 @@
         updatePlayUI();
         return;
       }
-      if (m.type === 'step') { OND.step = m; setOndStatus('AI ' + m.step + '/' + m.total); updatePlayUI(); return; }
+      if (m.type === 'step') {
+        OND.step = m;
+        /* 이미 다음 문장이 예약돼 있으면 진행 표시로 화면을 다시 그리지 않는다 */
+        if (!AP.timeline.length) { setOndStatus('AI ' + m.step + '/' + m.total); updatePlayUI(); }
+        return;
+      }
       const waiter = OND.waiters.get(m.id);
       if (!waiter) return;
       OND.waiters.delete(m.id);
@@ -1209,239 +1373,162 @@
     return new Blob([view], { type: 'audio/wav' });
   }
   function stopOndAudio() {
-    const el = OND.audio;
-    OND.audio = null;
-    if (!el) return;
-    detachAudio(el);
-    try { el.pause(); } catch (e) {}
+    if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} OND.phraseAudio = null; }
   }
   function ondKey(i) {
     const seg = R.segs[i];
     if (!seg) return '';
-    return 'ond|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + '|' + seg.lang + '|' + seg.text;
-  }
-  function trimOndCache(preserveKey) {
-    if (OND.cache.size <= OND.cacheMax) return;
-    const curText = R.segs[R.idx] ? R.segs[R.idx].text : '';
-    const nextText = R.segs[R.idx + 1] ? R.segs[R.idx + 1].text : '';
-    OND.cache.forEach((ent, key) => {
-      if (OND.cache.size <= OND.cacheMax) return;
-      if (key === preserveKey) return;
-      if (ent && (ent.el === OND.audio || ent.text === curText || ent.text === nextText)) return;
-      if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} }
-      OND.cache.delete(key);
-    });
+    return 'ond|' + S.ondVoice + '|' + (Number(S.ondSteps) || 4) + '|' + seg.lang + '|' + seg.text;
   }
   function ondEntry(i) {
     const key = ondKey(i);
-    if (!key) return { url: '', el: null, promise: null, failed: true, text: '' };
+    if (!key) return { i: i, buf: null, promise: null, failed: true, err: null, text: '' };
     let ent = OND.cache.get(key);
     if (ent) return ent;
     const seg = R.segs[i];
-    ent = { url: '', el: null, promise: null, failed: false, text: seg.text };
+    ent = { i: i, buf: null, promise: null, failed: false, err: null, text: seg.text };
     ent.promise = (async () => {
-      const res = await ondCall('speak', { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
-      const blob = pcmWav(new Float32Array(res.pcm), res.sr || 44100);
-      const url = URL.createObjectURL(blob);
-      const el = document.createElement('audio');
-      el.preload = 'auto';
-      el.src = url;
-      el.load();
-      ent.url = url;
-      ent.el = el;
+      const res = await ondCall('speak', { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 4 });
+      const pcm = new Float32Array(res.pcm);
+      const sr = res.sr || 44100;
+      const ctx = apCtx();
+      if (ctx && pcm.length) {
+        const b = ctx.createBuffer(1, pcm.length, sr);
+        if (b.copyToChannel) b.copyToChannel(pcm, 0); else b.getChannelData(0).set(pcm);
+        ent.buf = b;
+      }
+      ent.pcm = pcm;
+      ent.sr = sr;
       return ent;
     })();
     ent.promise.catch((e) => {
       ent.failed = true;
+      ent.err = e;
       OND.error = (e && e.message) || '음성 생성 실패';
     });
     OND.cache.set(key, ent);
-    trimOndCache(key);
+    trimEngineCache(OND.cache, OND.cacheMax);
     return ent;
-  }
-  function prefetchOnd(from, count) {
-    if (engineKind() !== 'ond') return;
-    for (let k = 1; k <= (count || 2); k++) {
-      const j = from + k;
-      if (j >= R.segs.length) break;
-      ondEntry(j);
-    }
   }
   function setOndStatus(text) {
     OND.status = text || '';
     if (engineKind() === 'ond') updatePlayUI();
   }
-  function startOndAudio(ent, i, my) {
-    const el = ent && ent.el;
-    if (!el) { ondFallback(i); return; }
-    stopOndAudio();
-    stopAiAudio();
-    OND.audio = el;
-    OND.status = '';
-    try { el.currentTime = 0; } catch (e) {}
-    el.playbackRate = clamp(S.rate, 0.25, 4);
-    el.onended = () => {
-      if (my !== speakId || R.paused) return;
-      advanceOnd(i, my);
-    };
-    el.onerror = () => {
-      if (my !== speakId) return;
-      ondFallback(i, '음성을 재생하지 못했어요');
-    };
-    el.onplay = () => {
-      if (my !== speakId) return;
-      R.playing = true; R.paused = false;
-      OND.status = '';
-      updatePlayUI();
-    };
-    el.onpause = () => {
-      if (my !== speakId) return;
-      if (!el.ended) { R.paused = true; updatePlayUI(); }
-    };
-    const pr = el.play();
-    if (pr && pr.catch) pr.catch(() => { if (my === speakId) ondFallback(i, '소리를 켜 주세요'); });
-    prefetchOnd(i, 2);
-    updatePlayUI();
-    saveDocPos();
+  function stopEveryAudio() {
+    apStop();
+    if (AI.phraseAudio) { detachAudio(AI.phraseAudio); try { AI.phraseAudio.pause(); } catch (e) {} AI.phraseAudio = null; }
+    if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} OND.phraseAudio = null; }
   }
-  function advanceOnd(i, my) {
-    if (my !== speakId) return;
-    const n = i + 1;
-    if (n >= R.segs.length) { stopPlayback(true); return; }
-    R.idx = n;
-    ensureRendered(n);
-    highlight(n, -1);
-    const ent = ondEntry(n);
-    if (ent.url && ent.el) startOndAudio(ent, n, my);
-    else speakOndAt(n);
-  }
-  function ondFallback(i, msg) {
-    OND.down = true;
-    stopOndAudio();
-    toast(msg || '무료 AI 음성을 만들지 못해 기기 목소리로 읽어요', 3200);
-    OND.status = '';
-    updatePlayUI();
-    if (speechOK()) speakDeviceAt(i);
-    else { R.playing = false; updatePlayUI(); }
-  }
-  async function speakOndAt(i) {
-    if (!R.doc || !R.segs.length) return;
-    if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
-    if (OND.down) return speakDeviceAt(i);
-    const my = ++speakId;
-    R.idx = i;
-    ensureRendered(i);
-    highlight(i, -1);
-    R.playing = true;
-    R.paused = false;
-    stopEveryAudio();
-    setOndStatus(OND.ready ? '준비…' : '모델 준비…');
-    updatePlayUI();
-    try {
-      if (!OND.ready) await ondPrepare(true);
-    } catch (e) {
-      if (my === speakId) ondFallback(i, '무료 AI 모델을 열지 못했어요');
-      return;
-    }
-    if (my !== speakId) return;
-    if (!OND.ready) { if (speechOK()) speakDeviceAt(i); return; }
-    const ent = ondEntry(i);
-    if (!ent.url) {
-      try { await ent.promise; } catch (e) {}
-    }
-    if (my !== speakId) return;
-    if (!ent.url || !ent.el) { ondFallback(i); return; }
-    startOndAudio(ent, i, my);
-  }
-  function stopEveryAudio() { stopAiAudio(); stopOndAudio(); }
 
-  function speakDeviceAt(i) {
-    if (!R.doc || !R.segs.length) return;
-    if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
-    if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
-    stopEveryAudio();
-    R.idx = i;
-    ensureRendered(i);
-    highlight(i, -1);
+  /* 기기·Edge 목소리 — 문장을 하나 미리 큐에 넣어 문장 사이 공백을 줄인다 */
+  const DEV = { ahead: -1, stall: 0, rescues: 0 };
+  function devUtter(i, my) {
     const seg = R.segs[i];
     const u = new SpeechSynthesisUtterance(seg.text);
-    const v = pickVoice(seg.lang);
+    const v = lockedVoice(seg.lang);
     if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = (LANGS[seg.lang] || LANGS.ko).tag; }
     u.rate = clamp(S.rate, 0.5, 2.5);
     u.pitch = clamp(S.pitch, 0, 2);
-    const my = ++speakId;
     u.onstart = () => {
       if (my !== speakId) return;
+      DEV.stall = 0;
+      DEV.rescues = 0;
       R.playing = true; R.paused = false;
-      updatePlayUI();
-      startWordPacing(R.segEls[i], my);
-    };
-    u.onboundary = (ev) => {
-      if (my !== speakId) return;
-      if (typeof ev.charIndex === 'number' && S.wordHL) {
-        stopWordPacing();
-        const el = R.segEls[i];
-        if (el) markWordEl(el, ev.charIndex);
+      if (i !== R.idx) {
+        R.idx = i;
+        ensureRendered(i);
+        highlight(i, -1);
+      } else {
+        updatePlayUI();
       }
+      devQueue(i, my);
+      saveDocPos();
     };
     u.onend = () => {
       if (my !== speakId) return;
-      if (R.paused) return;
-      advance();
+      if (i + 1 >= R.segs.length) {
+        if (DEV.ahead <= i) stopPlayback(true);
+        return;
+      }
+      devQueue(i + 1, my);
     };
     u.onerror = (ev) => {
       if (my !== speakId) return;
       const err = ev && ev.error;
       if (err === 'interrupted' || err === 'canceled') return;
       if (err === 'not-allowed') { toast('소리를 켜 주세요'); R.playing = false; updatePlayUI(); return; }
-      advance();
+      if (i + 1 < R.segs.length) devQueue(i + 1, my);
+      else stopPlayback(true);
     };
-    R.utt = u;
+    return u;
+  }
+  function devQueue(from, my) {
+    const target = Math.min(from + 1, R.segs.length - 1);
+    while (DEV.ahead < target) {
+      const j = DEV.ahead + 1;
+      DEV.ahead = j;
+      try { window.speechSynthesis.speak(devUtter(j, my)); } catch (e) { break; }
+    }
+  }
+  function speakDeviceAt(i) {
+    if (!R.doc || !R.segs.length) return;
+    if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
+    if (i < 0 || i >= R.segs.length) { stopPlayback(true); return; }
+    primeVoiceLock();
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+    const my = ++speakId;
+    R.idx = i;
+    ensureRendered(i);
+    highlight(i, -1);
     R.playing = true;
     R.paused = false;
-    try {
-      window.speechSynthesis.resume();
-      window.speechSynthesis.speak(u);
-    } catch (e) {
-      advance();
-    }
+    DEV.ahead = i - 1;
+    DEV.stall = 0;
+    /* cancel 직후 speak을 안 받는 안드로이드 크롬 버그를 피하려고 잠깐 띄운다 */
+    setTimeout(() => {
+      if (my !== speakId) return;
+      devQueue(i, my);
+      try { if (window.speechSynthesis.paused) window.speechSynthesis.resume(); } catch (e) {}
+    }, 60);
     updatePlayUI();
     saveDocPos();
   }
-  function advance() {
-    if (R.idx + 1 >= R.segs.length) { stopPlayback(true); return; }
-    speakAt(R.idx + 1);
+  /* 안드로이드 크롬은 긴 낭독을 스스로 멈추기도 한다. 멈추면 현재 문장부터 다시 건다. */
+  function devWatchStart() {
+    setInterval(() => {
+      if (engineKind() !== 'dev' || !R.playing || R.paused || !speechOK()) { DEV.stall = 0; return; }
+      const ss = window.speechSynthesis;
+      if (ss.paused) { try { ss.resume(); } catch (e) {} }
+      if (ss.speaking || ss.pending) { DEV.stall = 0; return; }
+      DEV.stall++;
+      if (DEV.stall < 2) return;
+      DEV.stall = 0;
+      DEV.rescues++;
+      if (DEV.rescues > 4) {
+        stopPlayback(false);
+        toast('기기 목소리로 읽지 못했어요. 목소리를 바꾸거나 화면을 켜 둔 채 다시 시도해 주세요.', 4000);
+        return;
+      }
+      speakDeviceAt(R.idx);
+    }, 1500);
   }
+
   function togglePlay() {
     if (!R.doc) { startReadFromInput(); return; }
     const k = engineKind();
-    const liveAudio = AI.audio || OND.audio;
     if (k === 'dev' && !speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
-    if (R.playing && R.paused) {
-      R.paused = false;
-      if (liveAudio) {
-        const pr = liveAudio.play();
-        if (pr && pr.catch) pr.catch(() => speakAt(R.idx));
-        updatePlayUI();
-      } else {
-        speakAt(R.idx);
-      }
+    if (R.playing && !R.paused) {
+      if (k === 'dev') { try { window.speechSynthesis.pause(); } catch (e) {} }
+      else apPause();
+      R.paused = true;
+      updatePlayUI();
+      saveDocPos();
       return;
     }
-    if (R.playing) {
-      if (liveAudio) {
-        try { liveAudio.pause(); } catch (e) {}
-        R.paused = true;
-        updatePlayUI();
-        saveDocPos();
-        return;
-      }
-      speakId++;
-      stopWordPacing();
-      try { window.speechSynthesis.cancel(); } catch (e) {}
-      setAiStatus('');
-      setOndStatus('');
-      R.paused = true;
+    if (R.playing && R.paused) {
+      if (k === 'dev') { try { window.speechSynthesis.resume(); } catch (e) {} }
+      else apResume();
+      R.paused = false;
       updatePlayUI();
       return;
     }
@@ -1451,8 +1538,11 @@
     speakId++;
     stopWordPacing();
     try { window.speechSynthesis.cancel(); } catch (e) {}
-    stopAiAudio();
-    stopOndAudio();
+    apStop();
+    AI.status = '';
+    OND.status = '';
+    DEV.ahead = -1;
+    DEV.stall = 0;
     if (AI.phraseAudio) { detachAudio(AI.phraseAudio); try { AI.phraseAudio.pause(); } catch (e) {} AI.phraseAudio = null; }
     if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} OND.phraseAudio = null; }
     R.playing = false;
@@ -1477,9 +1567,9 @@
     const pEng = $('pEngine');
     if (pEng) {
       const k = engineKind();
-      if (k === 'srv') pEng.textContent = AI.down ? '기기 전환' : (AI.status || '사람');
-      else if (k === 'ond') pEng.textContent = OND.down ? '기기 전환' : (OND.status || (OND.ready ? '무료 AI' : '무료 AI 준비'));
-      else pEng.textContent = '기기';
+      if (k === 'srv') pEng.textContent = AI.status || '서버 AI';
+      else if (k === 'ond') pEng.textContent = OND.status || (OND.ready ? '무료 AI' : '무료 AI 준비');
+      else pEng.textContent = '기기·Edge';
     }
     if ($('lbCount')) $('lbCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length + ' 문장' : '0 / 0 문장';
     if ($('lbPlayIco')) {
@@ -1498,6 +1588,41 @@
     $('player').hidden = !on;
     document.body.classList.toggle('player-on', !!on);
   }
+
+  /* ───────────── 가로보기 ───────────── */
+  /* 폰을 돌려도 자동 회전이 꺼져 있거나 설치 앱이 세로로 잠겨 있을 수 있다.
+     읽기 화면에서 버튼 하나로 전체화면 + 화면 회전을 요청하고, 안 되면 넓은 한 줄 배치로 보여 준다. */
+  let forceLand = false;
+  function naturalLand() { return window.innerWidth > window.innerHeight && window.innerHeight <= 640; }
+  function landOn() { return forceLand || naturalLand(); }
+  function paintLand() {
+    const on = landOn();
+    document.body.classList.toggle('land', on);
+    document.body.classList.toggle('phys-portrait', window.innerHeight > window.innerWidth);
+    const btn = $('btnOrient');
+    if (btn) {
+      btn.classList.toggle('on', on);
+      btn.textContent = on ? '⤡' : '⤢';
+      btn.title = on ? '세로로 보기' : '가로보기';
+      btn.setAttribute('aria-label', btn.title);
+    }
+  }
+  async function setForceLand(on) {
+    forceLand = !!on;
+    if (forceLand) {
+      try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch (e) {}
+      const so = screen.orientation;
+      let locked = false;
+      try { if (so && so.lock) { await so.lock('landscape'); locked = true; } } catch (e) {}
+      if (!locked) { try { if (so && so.lock) { await so.lock('landscape-primary'); locked = true; } } catch (e) {} }
+      if (!locked) toast('화면 회전을 켜거나 폰을 옆으로 돌려 주세요. 한 줄 배치로 보여 드릴게요.', 3200);
+    } else {
+      try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {}
+      try { if (document.fullscreenElement) await document.exitFullscreen(); } catch (e) {}
+    }
+    paintLand();
+  }
+  function toggleLand() { return setForceLand(!forceLand); }
 
   /* ───────────── sleep timer ───────────── */
   function setSleep(min) {
@@ -1584,7 +1709,7 @@
   async function speakPhrase(text) {
     const t = String(text || '').trim();
     if (!t) return;
-    if (R.playing || AI.audio || OND.audio) stopPlayback(false);
+    if (R.playing) stopPlayback(false);
     const k = engineKind();
     if (k === 'ond') {
       try {
@@ -1592,7 +1717,7 @@
         updatePlayUI();
         if (!OND.ready) await ondPrepare(true);
         const lang = detectLang(t);
-        const res = await ondCall('speak', { text: t, lang: lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
+        const res = await ondCall('speak', { text: t, lang: lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 4 });
         const blob = pcmWav(new Float32Array(res.pcm), res.sr || 44100);
         const url = URL.createObjectURL(blob);
         if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} }
@@ -1632,9 +1757,10 @@
     if (!speechOK()) { toast('이 브라우저는 음성 읽기를 지원하지 않아요'); return; }
     speakId++;
     try { window.speechSynthesis.cancel(); } catch (e) {}
+    primeVoiceLock();
     const lang = detectLang(t);
     const u = new SpeechSynthesisUtterance(t);
-    const v = pickVoice(lang);
+    const v = lockedVoice(lang);
     if (v) { u.voice = v; u.lang = v.lang; } else u.lang = (LANGS[lang] || LANGS.ko).tag;
     u.rate = clamp(S.rate, 0.5, 2.5);
     u.pitch = clamp(S.pitch, 0, 2);
@@ -1674,10 +1800,9 @@
   }
   function applyRateToPlayers() {
     const r = clamp(S.rate, 0.25, 4);
-    if (AI.audio) { try { AI.audio.playbackRate = r; } catch (e) {} }
-    if (OND.audio) { try { OND.audio.playbackRate = r; } catch (e) {} }
     if (AI.phraseAudio) { try { AI.phraseAudio.playbackRate = r; } catch (e) {} }
     if (OND.phraseAudio) { try { OND.phraseAudio.playbackRate = r; } catch (e) {} }
+    if (AP.active) apRateChange();
   }
   function setRate(v, silent) {
     S.rate = Number(v);
@@ -1686,8 +1811,9 @@
     if ($('rateRange')) $('rateRange').value = String(S.rate);
     if ($('pRate')) $('pRate').textContent = rateLabel();
     renderLandRate();
-    if (AI.audio || AI.phraseAudio || OND.audio || OND.phraseAudio) applyRateToPlayers();
+    if (AI.phraseAudio || OND.phraseAudio) applyRateToPlayers();
     else if (R.playing && !R.paused && engineKind() === 'dev') speakDeviceAt(R.idx);
+    else if (AP.active) apRateChange();
     if (!silent) toast('읽기 속도 ' + rateLabel());
   }
   function cycleRate() {
@@ -1706,7 +1832,7 @@
     if ($('ondRows')) $('ondRows').hidden = k !== 'ond';
     if ($('devRows')) $('devRows').hidden = k !== 'dev';
     if ($('srvRows')) $('srvRows').hidden = k !== 'srv';
-    if ($('engineHint')) $('engineHint').textContent = '서버 AI는 문장마다 서버에서 음성을 만들어 이어 읽어요. 읽는 글이 중계 서버를 거치고 글자 수만큼 크레딧을 써요(짧은 문장 하나 대략 1원 안팎). 연결이 안 되면 자동으로 기기 목소리로 넘어가요.';
+    if ($('engineHint')) $('engineHint').textContent = '서버 AI는 문장마다 서버에서 음성을 만들어 미리 준비해 이어 읽어요. 읽는 글이 중계 서버를 거치고 글자 수만큼 크레딧을 써요(짧은 문장 하나 대략 1원 안팎). 연결이 안 되면 목소리를 바꾸지 않고 잠시 멈추며 알려 줘요.';
     renderOndControls();
     updatePlayUI();
   }
@@ -1715,6 +1841,7 @@
     AI.down = false;
     AI.error = '';
     OND.down = false;
+    clearVoiceLock();
     saveSettings();
     renderEngineUI();
     renderLandVoice();
@@ -1731,19 +1858,14 @@
       stopPlayback(false);
     }
   }
-  function clearAiCache() {
-    AI.cache.forEach((ent) => { if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
-    AI.cache.clear();
-  }
-  function clearOndAudioCache() {
-    OND.cache.forEach((ent) => { if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
-    OND.cache.clear();
-  }
+  function clearAiCache() { AI.cache.clear(); }
+  function clearOndAudioCache() { OND.cache.clear(); }
   function restartIfPlaying() {
     if (R.doc && R.playing && !R.paused) { const at = R.idx; stopPlayback(false); speakAt(at); }
   }
   function applyVoiceChoice(value) {
     if (!value) return;
+    clearVoiceLock();
     const lang = (R.segs[R.idx] && R.segs[R.idx].lang) || 'ko';
     if (value.indexOf('ond:') === 0) {
       const id = value.slice(4);
@@ -1780,8 +1902,7 @@
     renderOndControls();
     renderLandVoice();
     if (engineKind() === 'ond') restartIfPlaying();
-  }
-  function renderOndControls() {
+  }  function renderOndControls() {
     const vSel = $('setOndVoice'), sSel = $('setOndSteps'), gpu = $('setOndGpu');
     if (vSel) {
       vSel.innerHTML = ST_STYLE_IDS.map((id) => '<option value="' + id + '"' + (id === S.ondVoice ? ' selected' : '') + '>' + esc(ST_STYLE_NAME[id]) + '</option>').join('');
@@ -2286,7 +2407,7 @@
         if (cancelled) throw new Error('cancelled');
         stat.textContent = (i + 1) + ' / ' + segs.length + ' 문장 만드는 중…';
         bar.style.width = Math.round((i / segs.length) * 100) + '%';
-        const res = await ondCall('speak', { text: segs[i].text, lang: segs[i].lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
+        const res = await ondCall('speak', { text: segs[i].text, lang: segs[i].lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 4 });
         sr = res.sr || sr;
         parts.push(new Float32Array(res.pcm));
         bar.style.width = Math.round(((i + 1) / segs.length) * 100) + '%';
@@ -2918,6 +3039,21 @@
     $('btnPrevChapter').addEventListener('click', () => jumpChapter(-1));
     $('btnNextChapter').addEventListener('click', () => jumpChapter(1));
 
+    // 가로보기
+    paintLand();
+    if ($('btnOrient')) $('btnOrient').addEventListener('click', toggleLand);
+    if ($('lbExit')) $('lbExit').addEventListener('click', () => setForceLand(false));
+    let landTimer = null;
+    const onViewportChange = () => {
+      clearTimeout(landTimer);
+      landTimer = setTimeout(paintLand, 120);
+    };
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('orientationchange', onViewportChange);
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement && forceLand) { forceLand = false; paintLand(); }
+    });
+
     // player
     $('pPlay').addEventListener('click', togglePlay);
     $('pPrev').addEventListener('click', () => jump(-1));
@@ -3063,9 +3199,13 @@
       S.rate = Number(e.target.value);
       if ($('rateVal')) $('rateVal').textContent = rateLabel();
       if ($('pRate')) $('pRate').textContent = rateLabel();
-      applyRateToPlayers();
     });
-    $('rateRange').addEventListener('change', () => { saveSettings(); toast('읽기 속도 ' + rateLabel()); });
+    $('rateRange').addEventListener('change', () => {
+      saveSettings();
+      if (R.playing && !R.paused && engineKind() === 'dev') speakDeviceAt(R.idx);
+      else applyRateToPlayers();
+      toast('읽기 속도 ' + rateLabel());
+    });
     $('pitchRange').addEventListener('input', (e) => { S.pitch = Number(e.target.value); $('pitchVal').textContent = S.pitch.toFixed(2); });
     $('pitchRange').addEventListener('change', saveSettings);
     $('rateRange').value = S.rate;
@@ -3138,6 +3278,7 @@
       S.readModel = e.target.value;
       if ((AI_VOICES[S.readModel] || []).map((v) => v[0]).indexOf(S.readVoice) < 0) S.readVoice = defaultReadVoiceFor(S.readModel);
       saveSettings();
+      clearVoiceLock();
       renderReadModelOptions();
       clearAiCache();
       if (R.playing) { const at = R.idx; stopPlayback(false); speakAt(at); }
@@ -3145,6 +3286,7 @@
     $('setReadVoice').addEventListener('change', (e) => {
       S.readVoice = e.target.value;
       saveSettings();
+      clearVoiceLock();
       clearAiCache();
       if (R.playing) { const at = R.idx; stopPlayback(false); speakAt(at); }
     });
@@ -3230,6 +3372,8 @@
     // resume last session
     document.body.classList.add('view-read');
     restoreLastSession();
+    devWatchStart();
+    paintLand();
 
     const tabParam = (location.search.match(/[?&]tab=(read|import|rec|lib|set)/) || [])[1];
     if (tabParam) switchView(tabParam);
@@ -3244,36 +3388,87 @@
       rate: S.rate,
       engine: S.engine,
       ondVoice: S.ondVoice,
-      ond: { state: OND.state, ready: OND.ready, pct: OND.pct, backend: OND.backend, error: OND.error, cache: OND.cache.size, audio: OND.audio ? { paused: OND.audio.paused, t: Math.round((OND.audio.currentTime || 0) * 10) / 10, dur: OND.audio.duration } : null },
+      ond: { state: OND.state, ready: OND.ready, pct: OND.pct, backend: OND.backend, error: OND.error, cache: OND.cache.size, step: Number(S.ondSteps) },
       readModel: readModel(),
       readVoice: readVoice(),
       ai: {
         down: AI.down,
         status: AI.status,
         cache: AI.cache.size,
-        loaded: Array.from(AI.cache.values()).filter((e) => !!e.url).length,
+        loaded: Array.from(AI.cache.values()).filter((e) => !!e.buf).length,
         route: AI.route,
-        error: AI.error,
-        audio: AI.audio ? { ready: AI.audio.readyState, t: Math.round((AI.audio.currentTime || 0) * 10) / 10, dur: AI.audio.duration, rate: AI.audio.playbackRate, paused: AI.audio.paused, src: !!AI.audio.src } : null
+        error: AI.error
       },
+      ap: {
+        active: AP.active,
+        state: AP.ctx ? AP.ctx.state : 'none',
+        schedIdx: AP.schedIdx,
+        playingIdx: AP.playingIdx,
+        scheduled: AP.timeline.length,
+        gapsMs: apGaps()
+      },
+      voiceLock: Object.keys(R.voiceLock || {}).map((k) => k + '=' + ((R.voiceLock[k] && R.voiceLock[k].name) || '기본')),
       segs: R.segs.slice(0, 12).map((s) => s.lang + '|' + s.text.slice(0, 24))
     });
+    window.__saytextPipeProbe = () => ({
+      active: AP.active,
+      state: AP.ctx ? AP.ctx.state : 'none',
+      schedIdx: AP.schedIdx,
+      playingIdx: AP.playingIdx,
+      timeline: AP.timeline.map((s) => ({ i: s.i, start: Math.round(s.start * 1000) / 1000, end: Math.round(s.end * 1000) / 1000, rate: s.rate })),
+      gapsMs: apGaps()
+    });
+    /* 예약 재생 점검 — 합성 대신 신음(Sine)으로 문장을 만들어 문장 사이 공백(ms)을 재 본다. */
+    window.__saytextPipeTest = async (n, genMs, sec) => {
+      n = n || 5; genMs = genMs || 400; sec = sec || 0.3;
+      const ctx = apCtx();
+      if (!ctx) return { error: '오디오를 쓸 수 없어요' };
+      const saved = { segs: R.segs, doc: R.doc, idx: R.idx, playing: R.playing, paused: R.paused, engine: S.engine };
+      try { await ctx.resume(); } catch (e) {}
+      const fake = [];
+      for (let i = 0; i < n; i++) fake.push({ pi: 0, text: '[시험] ' + (i + 1), lang: 'ko' });
+      R.doc = { id: 'doc-test', title: '시험', type: 'text', paras: [{ text: '시험' }], chapters: [] };
+      R.segs = fake;
+      S.engine = 'srv';
+      apEntryHook = (i) => {
+        const ent = { i: i, buf: null, promise: null, failed: false };
+        ent.promise = new Promise((res) => setTimeout(() => {
+          const len = Math.max(1, Math.round(sec * 44100));
+          const b = ctx.createBuffer(1, len, 44100);
+          const d = b.getChannelData(0);
+          for (let k = 0; k < len; k++) d[k] = Math.sin((2 * Math.PI * 330 * k) / 44100) * 0.15;
+          ent.buf = b;
+          res(ent);
+        }, genMs));
+        return ent;
+      };
+      R.playing = true; R.paused = false;
+      const ok = await apPlay(0);
+      await new Promise((r) => setTimeout(r, Math.round(n * sec * 1000 + genMs + 1400)));
+      const out = window.__saytextPipeProbe();
+      apStop();
+      apEntryHook = null;
+      R.segs = saved.segs; R.doc = saved.doc; R.idx = saved.idx;
+      R.playing = saved.playing; R.paused = saved.paused; S.engine = saved.engine;
+      out.started = ok;
+      return out;
+    };
     window.__saytextLib = async () => {
       try { return (await idbAll('items')).map((i) => ({ id: i.id, title: i.title, type: i.type, paras: (i.paras || []).length })); }
       catch (e) { return []; }
     };
     window.__saytextOnd = {
       prepare: (gpu) => { if (typeof gpu === 'boolean') S.ondGpu = gpu; return ondPrepare(true); },
-      synth: (text, lang) => ondCall('speak', { text: text, lang: lang || 'ko', voice: S.ondVoice, steps: Number(S.ondSteps) || 8 }),
+      synth: (text, lang) => ondCall('speak', { text: text, lang: lang || 'ko', voice: S.ondVoice, steps: Number(S.ondSteps) || 4 }),
       cached: ondModelsCached,
       clear: ondClearModels,
       state: () => ({ state: OND.state, pct: OND.pct, backend: OND.backend, ready: OND.ready, error: OND.error }),
       playText: async (text, lang) => {
-        const res = await ondCall('speak', { text: text, lang: lang || 'ko', voice: S.ondVoice, steps: Number(S.ondSteps) || 8 });
+        const res = await ondCall('speak', { text: text, lang: lang || 'ko', voice: S.ondVoice, steps: Number(S.ondSteps) || 4 });
         const url = URL.createObjectURL(pcmWav(new Float32Array(res.pcm), res.sr || 44100));
         const el = new Audio(url);
         stopOndAudio();
-        OND.audio = el;
+        OND.phraseAudio = el;
         await el.play().catch(() => {});
         return { url: url, secs: new Float32Array(res.pcm).length / (res.sr || 44100), sr: res.sr };
       }
@@ -3319,7 +3514,7 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.1.0</dd>' +
+      '<dt>버전</dt><dd>1.2.0</dd>' +
       '<dt>읽기 목소리</dt><dd>' + (engineKind() === 'srv' ? '서버 AI' : (engineKind() === 'ond' ? '무료 AI (기기 안)' : '기기·Edge 목소리')) + '</dd>' +
       '<dt>음성 읽기</dt><dd>' + (hasSynth ? '지원 (' + allVoices.length + '개)' : '미지원') + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +

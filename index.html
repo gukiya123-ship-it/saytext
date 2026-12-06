@@ -14,7 +14,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./styles.css?v=23">
+<link rel="stylesheet" href="./styles.css?v=24">
 </head>
 <body>
 
@@ -58,6 +58,7 @@
       <select class="lb-select lb-voice" id="lbVoice" aria-label="목소리 선택"></select>
       <select class="lb-select lb-rate" id="lbRate" aria-label="배속 선택"></select>
       <span class="lb-count" id="lbCount">0 / 0 문장</span>
+      <button class="lb-btn lb-exit" id="lbExit" title="세로로 보기" aria-label="세로로 보기">⤡</button>
     </div>
 
     <!-- 입력 모드 -->
@@ -95,6 +96,7 @@
           <span class="reader-meta" id="docMeta"></span>
         </div>
         <div class="row gap6">
+          <button class="icon-btn" id="btnOrient" title="가로보기" aria-label="가로보기">⤢</button>
           <button class="icon-btn" id="btnFocus" title="포커스 뷰">◎</button>
           <button class="icon-btn" id="btnEditText" title="편집">✎</button>
           <button class="icon-btn" id="btnSaveToLib" title="보관함에 저장">☆</button>
@@ -248,8 +250,8 @@
         <label class="field-col">
           <span class="field-label">음질 단계</span>
           <select id="setOndSteps" class="select wide">
-            <option value="8">표준 (8단계) · 자연스러움</option>
-            <option value="4">빠름 (4단계) · 두 배 빠름</option>
+            <option value="4">빠름 (4단계) · 끊김 없이 · 기본</option>
+            <option value="8">표준 (8단계) · 더 자연스러움</option>
           </select>
         </label>
         <label class="switch-row">
@@ -437,6 +439,6 @@ window.addEventListener('error', function (e) {
   d.textContent = '오류: ' + (e.message || '') + ' @' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || '');
 });
 </script>
-<script src="./app.js?v=23"></script>
+<script src="./app.js?v=24"></script>
 </body>
 </html>

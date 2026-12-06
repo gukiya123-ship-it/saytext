@@ -253,35 +253,60 @@ html[data-theme="light"] .btn.primary { color: #fff; }
 .lb-voice { flex: 1 1 240px; min-width: 150px; max-width: 420px; }
 .lb-rate { width: 104px; }
 .lb-count { margin-left: auto; font-size: 13px; color: var(--text-dim); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.lb-exit { flex: none; background: var(--bg-elev); border: 1px solid var(--line); width: 38px; height: 38px; }
+#btnOrient.on { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 60%, transparent); color: var(--text); }
 
-@media (orientation: landscape) and (max-height: 620px) {
-  body.view-read.is-reading .appbar,
-  body.view-read.is-reading .mode-switch,
-  body.view-read.is-reading .quick-bar,
-  body.view-read.is-reading .reader-head,
-  body.view-read.is-reading .reader-foot,
-  body.view-read.is-reading .tabbar,
-  body.view-read.is-reading .player { display: none !important; }
+/* ── 가로보기 (화면을 돌렸거나 가로보기 버튼을 눌렀을 때) ──
+   body.land 는 회전 여부와 상관없이 JS가 붙인다. 예전에는 orientation 미디어쿼리만 썼는데,
+   설치 앱이 세로로 잠겨 있거나 회전 잠금이 켜져 있으면 전혀 걸리지 않았다. */
+body.land.view-read.is-reading .appbar,
+body.land.view-read.is-reading .mode-switch,
+body.land.view-read.is-reading .quick-bar,
+body.land.view-read.is-reading .reader-head,
+body.land.view-read.is-reading .reader-foot,
+body.land.view-read.is-reading .tabbar,
+body.land.view-read.is-reading .player { display: none !important; }
+body.land.view-read.is-reading { padding-bottom: 0; }
+body.land.view-read.is-reading main { padding: 0; max-width: none; }
+body.land.view-read.is-reading #view-read {
+  gap: 0;
+  height: 100vh; height: 100dvh;
+  overflow: hidden;
+}
+body.land.view-read.is-reading #readingPane {
+  display: flex; flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+body.land.view-read.is-reading .land-bar {
+  display: flex; align-items: center; gap: 8px;
+  flex: none;
+  padding: 7px 10px;
+  padding-top: calc(7px + env(safe-area-inset-top));
+  background: color-mix(in srgb, var(--bg) 96%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--line);
+}
+body.land.view-read.is-reading .progress-line { height: 2px; border-radius: 0; flex: none; }
+body.land.view-read.is-reading .reader-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 26px 60px;
+  max-width: 1100px; margin: 0 auto; width: 100%;
+  font-size: calc(var(--font-read) + 1px);
+  line-height: 2.0;
+}
+body.land.view-read.is-reading .toast { bottom: 16px; }
+/* 화면은 아직 세로인데 한 줄 배치만 보여 주는 경우 — 바를 줄인다 */
+body.land.phys-portrait .lb-voice,
+body.land.phys-portrait .lb-rate { display: none; }
+body.land.phys-portrait .lb-play { padding: 9px 14px; font-size: 14px; }
+
+@media (orientation: landscape) and (max-height: 640px) {
+  /* JS가 아직 클래스를 못 붙였을 때를 대비한 안전망 */
   body.view-read.is-reading { padding-bottom: 0; }
-  body.view-read.is-reading main { padding: 0; max-width: none; }
-  body.view-read.is-reading #view-read { gap: 0; }
-  body.view-read.is-reading #readingPane { display: flex; flex-direction: column; }
-  body.view-read.is-reading .land-bar {
-    display: flex; align-items: center; gap: 10px;
-    position: sticky; top: 0; z-index: 60;
-    padding: 8px 12px;
-    background: color-mix(in srgb, var(--bg) 96%, transparent);
-    backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--line);
-  }
-  body.view-read.is-reading .progress-line { height: 2px; border-radius: 0; }
-  body.view-read.is-reading .reader-body {
-    padding: 10px 24px 48px;
-    max-width: 1180px; margin: 0 auto; width: 100%;
-    font-size: calc(var(--font-read) + 1px);
-    line-height: 2.0;
-  }
-  body.view-read.is-reading .toast { bottom: 16px; }
 }
 
 /* ── segmented control ── */
