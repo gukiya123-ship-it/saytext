@@ -1290,7 +1290,6 @@
     OND.state = 'idle';
     OND.pct = 0;
     OND.backend = '';
-    OND.cache.forEach((ent) => { if (ent && ent.url) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
     OND.cache.clear();
     renderOndStatus();
   }
