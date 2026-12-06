@@ -735,7 +735,7 @@
         if (i < 0 || i >= R.segs.length) break;
         const ctx = AP.ctx;
         if (!ctx) break;
-        if (AP.timeline.length && AP.chainStart - ctx.currentTime > 8) break;
+        if (AP.timeline.length && AP.chainStart - ctx.currentTime > 25) break;
         const ent = apEntry(i);
         if (!ent) break;
         if (!ent.buf) {
@@ -792,7 +792,7 @@
       const last = AP.timeline[AP.timeline.length - 1];
       if (last && AP.schedIdx >= R.segs.length && t > last.end + 0.15) { stopPlayback(true); return; }
       /* 예약된 음성이 얼마 안 남았으면 다음 문장을 이어서 예약한다 */
-      if (AP.schedIdx < R.segs.length && AP.chainStart - t < 6) apFill(gen);
+      if (AP.schedIdx < R.segs.length && AP.chainStart - t < 18) apFill(gen);
       if (!AP.timeline.length && R.playing && !R.paused) {
         if (engineKind() === 'ond') setOndStatus(OND.ready ? '만드는 중…' : '모델 준비…');
         else setAiStatus('만드는 중…');
@@ -853,7 +853,7 @@
   }
   function aiPrefetch(from) {
     if (engineKind() === 'dev') return;
-    const depth = engineKind() === 'ond' ? 4 : 3;
+    const depth = engineKind() === 'ond' ? 6 : 3;
     for (let j = from + 1; j <= Math.min(from + depth, R.segs.length - 1); j++) apEntry(j);
   }
 
@@ -951,7 +951,7 @@
     updatePlayUI();
     saveDocPos();
   }
-  function engineKind() { return (S.engine === 'srv' || S.engine === 'ond') ? S.engine : 'dev'; }
+  function engineKind() { return (S.engine === 'ond' || S.engine === 'srv') ? 'ond' : 'dev'; }
   function engineLabel() {
     const k = engineKind();
     return k === 'srv' ? '서버 AI' : (k === 'ond' ? '무료 AI' : '기기·Edge');
@@ -1464,7 +1464,7 @@
     return u;
   }
   function devQueue(from, my) {
-    const target = Math.min(from + 1, R.segs.length - 1);
+    const target = Math.min(from + 2, R.segs.length - 1);
     while (DEV.ahead < target) {
       const j = DEV.ahead + 1;
       DEV.ahead = j;
@@ -1954,10 +1954,9 @@
       ? (OND.state === 'ready' ? '이 기기에서 바로 만들어요. 처음 문장은 몇 초 걸릴 수 있어요.' : (OND.state === 'loading' ? '모델 준비 중 ' + OND.pct + '%' : (OND.state === 'cached' ? '모델을 받아 뒀어요. 고르면 준비해서 읽어요.' : '모델(약 398MB)을 한 번 받아야 해요.')))
       : (k === 'dev' ? '크레딧 0원. 목록에 자연 음성(Edge)이 있으면 그게 가장 좋아요.' : '글자 수만큼 크레딧을 써요. 연결이 안 되면 기기 목소리로 넘어가요.');
     openSheet('<h3>목소리</h3>' +
-      '<div class="seg seg3" id="vsSeg">' +
+      '<div class="seg seg2" id="vsSeg">' +
       '<button class="seg-btn' + (k === 'ond' ? ' active' : '') + '" data-engine="ond">무료 AI</button>' +
       '<button class="seg-btn' + (k === 'dev' ? ' active' : '') + '" data-engine="dev">기기·Edge</button>' +
-      '<button class="seg-btn' + (k === 'srv' ? ' active' : '') + '" data-engine="srv">서버 AI</button>' +
       '</div>' +
       '<div class="vs-list">' + list + '</div>' +
       '<p class="hint" id="vsHint" style="margin-top:10px">' + esc(note) + '</p>' +
