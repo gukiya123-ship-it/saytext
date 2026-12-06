@@ -809,6 +809,22 @@
   };
   let apEntryHook = null;
 
+  /* ── 무료 AI 배속: 오디오를 억지로 늘이고 줄이면(타임 스트레치) 2배 이상에서 목소리가 뭉개진다.
+     그래서 Supertonic 모델에 속도를 직접 넣어 말 자체를 빠르게 만들고(최대 2.0x),
+     그 이상만 <audio> 배속으로 살짝 보탠다. 3x = 모델 2.0x × 재생 1.5x. */
+  const OND_SPEEDS = [0.7, 0.85, 1, 1.2, 1.4, 1.6, 1.8, 2.0];
+  function ondModelSpeed(rate) {
+    const r = clamp(Number(rate) || 1, 0.5, 3.0);
+    let best = OND_SPEEDS[0];
+    for (let k = 0; k < OND_SPEEDS.length; k++) if (OND_SPEEDS[k] <= r + 1e-6) best = OND_SPEEDS[k];
+    return best;
+  }
+  function apPlayRate(ent) {
+    const r = clamp(S.rate, 0.5, 3.0);
+    const sp = ent && ent.speed ? ent.speed : 1;
+    return clamp(r / sp, 0.5, 3.0);
+  }
+
   function apEl() {
     if (AP.el) return AP.el;
     const el = new Audio();
@@ -898,7 +914,8 @@
     }
     if (R.paused) return;
     const el = apEl();
-    const rate = clamp(S.rate, 0.5, 3.0);
+    AP.curEnt = ent;
+    const rate = apPlayRate(ent);
     el.onended = null;
     el.onerror = null;
     el.muted = false;
@@ -951,19 +968,21 @@
       AP.el.preservesPitch = true;
       AP.el.mozPreservesPitch = true;
       AP.el.webkitPreservesPitch = true;
-      AP.el.playbackRate = clamp(S.rate, 0.5, 3.0);
+      AP.el.playbackRate = apPlayRate(AP.curEnt);
       const p = AP.el.play();
       if (p && p.catch) p.catch(() => {});
     }
   }
   function apRateChange() {
     if (!AP.el) return;
-    const rate = clamp(S.rate, 0.5, 3.0);
+    const rate = apPlayRate(AP.curEnt);
     AP.el.preservesPitch = true;
     AP.el.mozPreservesPitch = true;
     AP.el.webkitPreservesPitch = true;
     AP.el.defaultPlaybackRate = rate;
     AP.el.playbackRate = rate;
+    /* 모델 속도 단계가 바뀌었으면 다음 문장들을 새 속도로 미리 만들어 둔다 */
+    if (engineKind() === 'ond' && AP.idx >= 0) { try { aiPrefetch(AP.idx); } catch (e) {} }
   }
   function apEntry(i) {
     if (apEntryHook) return apEntryHook(i);
@@ -1189,7 +1208,7 @@
       return out.length ? out : [String(text).slice(0, maxLen)];
     }
 
-    async function synthOne(text, lang, style, steps, idx, count) {
+    async function synthOne(text, lang, style, steps, idx, count, speed) {
       var prep = preprocess(text, lang);
       var cps = Array.from(prep), len = cps.length;
       var ids = new BigInt64Array(len);
@@ -1200,7 +1219,7 @@
       var textIds = new ort.Tensor('int64', ids, [1, len]);
       var textMask = new ort.Tensor('float32', mask(len), [1, 1, len]);
       var dpOut = await sessions.duration_predictor.run({ text_ids: textIds, style_dp: style.dp, text_mask: textMask });
-      var dur = Number(dpOut.duration.data[0]);
+      var dur = Number(dpOut.duration.data[0]) / (speed > 0 ? speed : 1);
       var teOut = await sessions.text_encoder.run({ text_ids: textIds, style_ttl: style.ttl, text_mask: textMask });
       var textEmb = teOut.text_emb;
       var sr = cfg.ae.sample_rate;
@@ -1232,18 +1251,19 @@
       return new Float32Array(voc.wav_tts.data);
     }
 
-    async function speak(id, text, lang, voice, steps, styleData) {
+    async function speak(id, text, lang, voice, steps, styleData, speed) {
+      speed = Number(speed) > 0 ? Number(speed) : 1;
       try {
         if (!sessions.vector_estimator) throw new Error('모델이 아직 준비되지 않았어요');
         var style = await loadStyle(voice, styleData);
         var maxLen = (lang === 'ko' || lang === 'ja') ? 65 : 180;
         var pieces = chunkText(text, maxLen);
         var sr = cfg.ae.sample_rate;
-        var gap = Math.floor(0.25 * sr);
+        var gap = Math.floor(0.25 * sr / speed);
         var total = 0;
         var parts = [];
         for (var p = 0; p < pieces.length; p++) {
-          var wav = await synthOne(pieces[p], lang, style, steps, p, pieces.length);
+          var wav = await synthOne(pieces[p], lang, style, steps, p, pieces.length, speed);
           parts.push(wav);
           total += wav.length + (p < pieces.length - 1 ? gap : 0);
         }
@@ -1276,7 +1296,7 @@
           );
         });
       } else if (m.type === 'speak') {
-        chain = chain.then(function () { return speak(m.id, m.text, m.lang, m.voice, m.steps, m.styleData); });
+        chain = chain.then(function () { return speak(m.id, m.text, m.lang, m.voice, m.steps, m.styleData, m.speed); });
       }
     };
   }
@@ -1575,7 +1595,8 @@
   const AUDIO_CACHE = 'saytext-audio-v1';
   function audioKey(seg) {
     if (!seg) return '';
-    const s = 'v1|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + '|' + seg.lang + '|' + seg.text;
+    const sp = ondModelSpeed(S.rate);
+    const s = 'v1|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + (sp === 1 ? '' : '|s' + sp) + '|' + seg.lang + '|' + seg.text;
     let h = 2166136261;
     for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return location.origin + '/__saytext_audio/' + (h >>> 0).toString(36) + '-' + s.length.toString(36);
@@ -1615,7 +1636,7 @@
   function ondKey(i) {
     const seg = R.segs[i];
     if (!seg) return '';
-    return 'ond|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + '|' + seg.lang + '|' + seg.text;
+    return 'ond|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + '|s' + ondModelSpeed(S.rate) + '|' + seg.lang + '|' + seg.text;
   }
   function ondEntry(i, isPrefetch) {
     const key = ondKey(i);
@@ -1627,7 +1648,7 @@
       return ent;
     }
     const seg = R.segs[i];
-    ent = { i: i, url: '', promise: null, failed: false, err: null, text: seg.text, pendingJob: null };
+    ent = { i: i, url: '', promise: null, failed: false, err: null, text: seg.text, pendingJob: null, speed: ondModelSpeed(S.rate) };
     ent.promise = (async () => {
       const akey = audioKey(seg);
       if (S.offlineCache !== false && akey) {
@@ -1642,7 +1663,7 @@
       const styleData = await stDownloadJson(ST_REPO + '/voice_styles/' + S.ondVoice + '.json').catch(() => null);
       if (!isPrefetch && (!AP.el || AP.el.paused)) setOndStatus('만드는 중…');
       const res = await new Promise((resolve, reject) => {
-        const job = { payload: { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8, styleData: styleData }, prefetch: !!isPrefetch, resolve: resolve, reject: reject };
+        const job = { payload: { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8, styleData: styleData, speed: ent.speed }, prefetch: !!isPrefetch, resolve: resolve, reject: reject };
         ent.pendingJob = () => {
           job.prefetch = false;
           const curIdx = OND.queue.indexOf(job);
