@@ -1769,7 +1769,7 @@
   }
 
   /* ───────────── 속도 / 엔진 전환 ───────────── */
-  const RATE_STEPS = [0.7, 0.8, 0.9, 1, 1.2, 1.5, 2];
+  const RATE_STEPS = [0.5, 0.7, 0.8, 0.9, 1, 1.2, 1.4, 1.5, 1.7, 2, 2.2, 2.5];
   function rateLabel() { return Number(S.rate).toFixed(2).replace(/0$/, '') + 'x'; }
   function renderLandRate() {
     const sel = $('lbRate');
@@ -1821,6 +1821,22 @@
     let idx = 0, best = Infinity;
     RATE_STEPS.forEach((v, i) => { const d = Math.abs(v - S.rate); if (d < best) { best = d; idx = i; } });
     setRate(RATE_STEPS[(idx + 1) % RATE_STEPS.length]);
+  }
+  function openRateSheet() {
+    const cur = Number(S.rate);
+    const btns = RATE_STEPS.map((v) => {
+      const on = Math.abs(v - cur) < 0.01;
+      const lbl = Number(v).toFixed(1) + 'x';
+      return '<button class="chip' + (on ? ' active' : '') + '" data-rate="' + v + '" style="min-width:68px;justify-content:center">' + lbl + '</button>';
+    }).join('');
+    openSheet('<h3>읽기 속도</h3><p class="hint">원하는 배속을 바로 골라 주세요.</p>' +
+      '<div class="row gap wrap" id="rateSheetRow" style="margin-top:12px">' + btns + '</div>' +
+      '<div class="row gap" style="margin-top:14px"><button class="btn ghost grow" id="rateSheetClose">닫기</button></div>');
+    qsa('#rateSheetRow .chip').forEach((b) => b.addEventListener('click', () => {
+      setRate(Number(b.dataset.rate));
+      closeSheet();
+    }));
+    $('rateSheetClose').addEventListener('click', closeSheet);
   }
   function renderEngineUI() {
     const k = engineKind();
@@ -3273,7 +3289,7 @@
     $('btnEngineChip').addEventListener('click', openVoiceSheet);
     $('pEngine').addEventListener('click', openVoiceSheet);
     qsa('#engineSeg .seg-btn').forEach((b) => b.addEventListener('click', () => setEngine(b.dataset.engine)));
-    $('pRate').addEventListener('click', cycleRate);
+    $('pRate').addEventListener('click', openRateSheet);
     $('btnFilePicker').addEventListener('click', openFilePicker);
     $('setReadModel').addEventListener('change', (e) => {
       S.readModel = e.target.value;
