@@ -487,6 +487,20 @@
   };
   let speakId = 0;
 
+  /* 필터를 거친 뒤 실제로 읽을 글 — 건너뛴 조각은 빈칸으로 바꿔 문장이 끊기지 않게 한다. */
+  function readText(text) {
+    const src = String(text == null ? '' : text);
+    if (!S.skipJunk) return src;
+    const parts = filterParts(src);
+    if (!parts.length) return '';
+    let out = '';
+    parts.forEach((p) => { out += p.skip ? ' ' : p.text; });
+    return out
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\s+([,.;:!?…。！？])/g, '$1')
+      .split('\n').map((l) => l.trim()).join('\n').trim();
+  }
+
   function buildSegments(paras) {
     const segs = [];
     R.paraParts = new Array(paras.length);
@@ -494,11 +508,9 @@
     paras.forEach((p, pi) => {
       const parts = filterParts(p.text);
       R.paraParts[pi] = parts;
-      parts.forEach((part) => {
-        if (part.skip) return;
-        const sents = splitSentences(part.text);
-        sents.forEach((s) => segs.push({ pi: pi, text: s, lang: detectLang(s) }));
-      });
+      const txt = readText(p.text);
+      if (!txt) { R.paraCum[pi + 1] = segs.length; return; }
+      splitSentences(txt).forEach((s) => segs.push({ pi: pi, text: s, lang: detectLang(s) }));
       R.paraCum[pi + 1] = segs.length;
     });
     return segs;
@@ -577,38 +589,30 @@
     let segPtr = (R.paraCum && R.paraCum[start]) || 0;
     for (let pi = start; pi < end; pi++) {
       const p = R.doc.paras[pi];
-      const parts = (R.paraParts && R.paraParts[pi]) || filterParts(p.text);
+      const txt = readText(p.text);
+      if (!txt) continue;
       const el = document.createElement('p');
       if (p.isHeading) el.className = 'ch-title';
-      parts.forEach((part) => {
-        if (part.skip) {
-          const sk = document.createElement('span');
-          sk.className = 'sk';
-          sk.textContent = part.text;
-          el.appendChild(sk);
-          return;
-        }
-        splitSentences(part.text).forEach((s) => {
-          const i = segPtr++;
-          const span = document.createElement('span');
-          span.className = 's';
-          span.dataset.i = String(i);
-          const words = s.match(/\S+\s*/g) || [s];
-          words.forEach((w) => {
-            const t = w.replace(/\s+$/, '');
-            const sp = w.slice(t.length);
-            const we = document.createElement('w');
-            we.textContent = t;
-            span.appendChild(we);
-            if (sp) span.appendChild(document.createTextNode(sp));
-          });
-          span.addEventListener('click', () => { R.idx = i; speakAt(i); });
-          el.appendChild(span);
-          el.appendChild(document.createTextNode(' '));
-          if (R.segEls[i] === undefined) R.segEls[i] = span;
+      splitSentences(txt).forEach((s) => {
+        const i = segPtr++;
+        const span = document.createElement('span');
+        span.className = 's';
+        span.dataset.i = String(i);
+        const words = s.match(/\S+\s*/g) || [s];
+        words.forEach((w) => {
+          const t = w.replace(/\s+$/, '');
+          const sp = w.slice(t.length);
+          const we = document.createElement('w');
+          we.textContent = t;
+          span.appendChild(we);
+          if (sp) span.appendChild(document.createTextNode(sp));
         });
+        span.addEventListener('click', () => { R.idx = i; speakAt(i); });
+        el.appendChild(span);
+        el.appendChild(document.createTextNode(' '));
+        if (R.segEls[i] === undefined) R.segEls[i] = span;
       });
-      if (parts.length) frag.appendChild(el);
+      frag.appendChild(el);
     }
     const sentinel = qs('#readSentinel');
     if (sentinel) sentinel.remove();
@@ -3393,7 +3397,7 @@
       '<label class="switch-row"><span>인터넷 주소 (http…)</span><input type="checkbox" id="fltUrl" class="switch"' + chk(S.skipUrls !== false) + '></label>' +
       '<label class="switch-row"><span>숫자만 있는 줄·각주</span><input type="checkbox" id="fltNum" class="switch"' + chk(S.skipNumLines !== false) + '></label>' +
       '</div>' +
-      '<p class="hint" style="margin-top:8px">건너뛴 부분은 본문에 흐리게 보여요.</p>' +
+      '<p class="hint" style="margin-top:8px">건너뛴 부분은 화면에서도 숨기고 읽지 않아요.</p>' +
       '<div class="row gap" style="margin-top:12px"><button class="btn ghost grow" id="fltClose">닫기</button></div>');
     const sync = () => {
       S.skipJunk = $('fltOn').checked;
