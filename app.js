@@ -1005,9 +1005,11 @@
     if (apEntryHook) return apEntryHook(i);
     return engineKind() === 'ond' ? ondEntry(i) : aiEntry(i);
   }
+  /* 무료 AI는 재생하는 동안 쉬지 않고 뒤 문장들을 계속 만들어 둔다 (한 문장 읽을 때마다 창이 앞으로 밀림) */
+  const OND_AHEAD = 40;
   function aiPrefetch(from) {
     if (engineKind() === 'dev') return;
-    const depth = engineKind() === 'ond' ? 6 : 3;
+    const depth = engineKind() === 'ond' ? OND_AHEAD : 3;
     for (let j = from + 1; j <= Math.min(from + depth, R.segs.length - 1); j++) {
       if (engineKind() === 'ond') ondEntry(j, true);
       else apEntry(j);
@@ -1032,7 +1034,7 @@
     const keep = AP.playingIdx >= 0 ? AP.playingIdx : R.idx;
     cache.forEach((ent, key) => {
       if (cache.size <= max) return;
-      if (ent && typeof ent.i === 'number' && Math.abs(ent.i - keep) <= 4) return;
+      if (ent && typeof ent.i === 'number' && ent.i >= keep - 3 && ent.i <= keep + OND_AHEAD) return;
       if (ent && ent.url && ent.url !== AP.curUrl) {
         try { URL.revokeObjectURL(ent.url); } catch (e) {}
         ent.url = '';
@@ -1336,7 +1338,7 @@
 
   const OND = {
     worker: null, ready: false, state: 'idle', pct: 0, phase: '', backend: '', error: '',
-    loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 16,
+    loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 48,
     status: '', down: false, step: null, phraseAudio: null,
     queue: [], busy: false
   };
@@ -1723,7 +1725,6 @@
           try { audioCachePut(akey, wavBlob); } catch (e) {}
         }
       }
-      ent.pcm = pcm;
       ent.sr = sr;
       return ent;
     })();
