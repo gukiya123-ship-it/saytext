@@ -884,7 +884,7 @@
         const offset = AP.startOffset > 0 ? Math.min(AP.startOffset, Math.max(0, ent.buf.duration - 0.05)) : 0;
         AP.startOffset = 0;
         const start = Math.max(AP.chainStart, ctx.currentTime + 0.02);
-        try { src.start(start, offset); } catch (e) { break; }
+        try { src.start(start, offset); } catch (e) { apFail(i, e); return; }
         const dur = Math.max(0.05, (ent.buf.duration - offset) / rate);
         const item = { src: src, i: i, start: start, end: start + dur, rate: rate };
         AP.sources.push(item);
@@ -925,7 +925,10 @@
       /* 예약된 음성이 얼마 안 남았으면 다음 문장을 이어서 예약한다 */
       if (AP.schedIdx < R.segs.length && AP.chainStart - t < 18) apFill(gen);
       if (!AP.timeline.length && R.playing && !R.paused) {
-        if (engineKind() === 'ond') setOndStatus(OND.ready ? '만드는 중…' : '모델 준비…');
+        if (engineKind() === 'ond') {
+          if (!OND.ready) setOndStatus('모델 준비…');
+          else if (!/^AI \d+\//.test(OND.status || '')) setOndStatus('만드는 중…');
+        }
         else setAiStatus('만드는 중…');
       } else if (AP.timeline.length) {
         if (engineKind() === 'ond' && OND.status) setOndStatus('');
@@ -984,8 +987,11 @@
   }
   function aiPrefetch(from) {
     if (engineKind() === 'dev') return;
-    const depth = engineKind() === 'ond' ? 6 : 3;
-    for (let j = from + 1; j <= Math.min(from + depth, R.segs.length - 1); j++) apEntry(j);
+    const depth = engineKind() === 'ond' ? 3 : 3;
+    for (let j = from + 1; j <= Math.min(from + depth, R.segs.length - 1); j++) {
+      if (engineKind() === 'ond') ondEntry(j, true);
+      else apEntry(j);
+    }
   }
 
   function aiKey(i) {
@@ -1059,7 +1065,10 @@
     R.playing = true;
     R.paused = false;
     const my = ++speakId;
-    if (k === 'ond') setOndStatus(OND.ready ? '준비…' : '모델 준비…');
+    /* 모델 준비를 기다리기 전에 사용자 클릭 제스처 안에서 AudioContext 잠금을 먼저 풀어 둔다. */
+    const preCtx = apCtx();
+    if (preCtx && preCtx.state !== 'running') { try { preCtx.resume().catch(() => {}); } catch (e) {} }
+    if (k === 'ond') { ondDropPrefetch(); setOndStatus(OND.ready ? '만드는 중…' : '모델 준비…'); }
     else setAiStatus('준비…');
     updatePlayUI();
     if (k === 'ond' && !OND.ready) {
@@ -1280,7 +1289,8 @@
   const OND = {
     worker: null, ready: false, state: 'idle', pct: 0, phase: '', backend: '', error: '',
     loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 8,
-    status: '', down: false, step: null, phraseAudio: null
+    status: '', down: false, step: null, phraseAudio: null,
+    queue: [], busy: false
   };
 
   function ondWorkerInit() {
@@ -1325,14 +1335,63 @@
     const w = ondWorkerInit();
     const id = 'r' + (++OND.seq);
     return new Promise((resolve, reject) => {
-      OND.waiters.set(id, { resolve, reject });
+      let timer = null;
+      if (type === 'speak') {
+        timer = setTimeout(() => {
+          if (OND.waiters.has(id)) {
+            OND.waiters.delete(id);
+            ondResetWorker();
+            OND.ready = false;
+            OND.state = 'cached';
+            reject(new Error('음성 만들기 시간이 너무 오래 걸려 다시 준비할게요'));
+          }
+        }, 45000);
+      }
+      OND.waiters.set(id, {
+        resolve: (v) => { if (timer) clearTimeout(timer); resolve(v); },
+        reject: (e) => { if (timer) clearTimeout(timer); reject(e); }
+      });
       try { w.postMessage(Object.assign({ type: type, id: id }, payload || {}), transfer || []); }
-      catch (e) { OND.waiters.delete(id); reject(e); }
+      catch (e) { if (timer) clearTimeout(timer); OND.waiters.delete(id); reject(e); }
     });
+  }
+  function ondPump() {
+    if (OND.busy || !OND.queue.length) return;
+    OND.busy = true;
+    const job = OND.queue.shift();
+    ondCall('speak', job.payload)
+      .then(job.resolve, job.reject)
+      .finally(() => { OND.busy = false; ondPump(); });
+  }
+  function ondSpeakQueued(payload, isPrefetch) {
+    return new Promise((resolve, reject) => {
+      const job = { payload: payload, prefetch: !!isPrefetch, resolve: resolve, reject: reject };
+      if (isPrefetch) {
+        OND.queue.push(job);
+      } else {
+        /* 지금 읽을 문장은 미리 만들기(prefetch)보다 먼저 실행한다 */
+        let idx = OND.queue.findIndex((q) => q.prefetch);
+        if (idx < 0) OND.queue.push(job);
+        else OND.queue.splice(idx, 0, job);
+      }
+      ondPump();
+    });
+  }
+  function ondDropPrefetch() {
+    if (!OND.queue.length) return;
+    const keep = [];
+    OND.queue.forEach((job) => {
+      if (job.prefetch) job.reject(new Error('대기 취소'));
+      else keep.push(job);
+    });
+    OND.queue = keep;
   }
   function ondResetWorker() {
     if (OND.worker) { try { OND.worker.terminate(); } catch (e) {} }
     OND.worker = null;
+    OND.busy = false;
+    OND.queue.forEach((job) => job.reject(new Error('다시 준비해요')));
+    OND.queue = [];
     OND.waiters.forEach((w2) => w2.reject(new Error('다시 준비해요')));
     OND.waiters.clear();
   }
@@ -1549,15 +1608,19 @@
   function ondKey(i) {
     const seg = R.segs[i];
     if (!seg) return '';
-    return 'ond|' + S.ondVoice + '|' + (Number(S.ondSteps) || 4) + '|' + seg.lang + '|' + seg.text;
+    return 'ond|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + '|' + seg.lang + '|' + seg.text;
   }
-  function ondEntry(i) {
+  function ondEntry(i, isPrefetch) {
     const key = ondKey(i);
     if (!key) return { i: i, buf: null, promise: null, failed: true, err: null, text: '' };
     let ent = OND.cache.get(key);
-    if (ent) return ent;
+    if (ent) {
+      /* 이미 prefetch로 대기 중이던 문장을 지금 당장 읽어야 하면 우선순위를 끌어올린다 */
+      if (!isPrefetch && ent.pendingJob) ent.pendingJob();
+      return ent;
+    }
     const seg = R.segs[i];
-    ent = { i: i, buf: null, promise: null, failed: false, err: null, text: seg.text };
+    ent = { i: i, buf: null, promise: null, failed: false, err: null, text: seg.text, pendingJob: null };
     ent.promise = (async () => {
       const akey = audioKey(seg);
       if (S.offlineCache !== false && akey) {
@@ -1575,7 +1638,27 @@
           }
         }
       }
-      const res = await ondCall('speak', { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 4 });
+      const res = await new Promise((resolve, reject) => {
+        const job = { payload: { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 }, prefetch: !!isPrefetch, resolve: resolve, reject: reject };
+        ent.pendingJob = () => {
+          job.prefetch = false;
+          const curIdx = OND.queue.indexOf(job);
+          if (curIdx > 0) {
+            OND.queue.splice(curIdx, 1);
+            const firstPre = OND.queue.findIndex((q) => q.prefetch);
+            if (firstPre < 0) OND.queue.push(job);
+            else OND.queue.splice(firstPre, 0, job);
+          }
+        };
+        if (isPrefetch) OND.queue.push(job);
+        else {
+          const firstPre = OND.queue.findIndex((q) => q.prefetch);
+          if (firstPre < 0) OND.queue.push(job);
+          else OND.queue.splice(firstPre, 0, job);
+        }
+        ondPump();
+      });
+      ent.pendingJob = null;
       const pcm = new Float32Array(res.pcm);
       const sr = res.sr || 44100;
       const ctx = apCtx();
@@ -1592,6 +1675,8 @@
       return ent;
     })();
     ent.promise.catch((e) => {
+      ent.pendingJob = null;
+      if (e && e.message === '대기 취소') { OND.cache.delete(key); return; }
       ent.failed = true;
       ent.err = e;
       OND.error = (e && e.message) || '음성 생성 실패';
@@ -2058,9 +2143,8 @@
     if (!R.doc || !R.segs || !R.segs.length) return;
     if (engineKind() === 'ond' && OND.state === 'ready') {
       const from = Math.max(0, R.idx || 0);
-      for (let j = from; j <= Math.min(from + 2, R.segs.length - 1); j++) {
-        ondEntry(j);
-      }
+      ondEntry(from, true);
+      if (from + 1 < R.segs.length) ondEntry(from + 1, true);
     }
   }
   function clearAiCache() { AI.cache.clear(); }
@@ -4073,7 +4157,7 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.3.2 (v34)</dd>' +
+      '<dt>버전</dt><dd>1.3.3 (v35)</dd>' +
       '<dt>읽기 목소리</dt><dd>무료 AI (기기 안)</dd>' +
       '<dt>모델</dt><dd>' + (OND.ready ? '준비됨' : (OND.state === 'cached' ? '받아 둠' : '받지 않음')) + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
