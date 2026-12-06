@@ -801,102 +801,71 @@
     phraseAudio: null
   };
 
-  /* ── 끊김 없는 이어 읽기 — 다음 문장을 Web Audio에 미리 예약해 문장 사이 공백을 없앤다.
-     문장마다 <audio>를 새로 만들어 재생하면 그 시작 지연이 그대로 공백이 된다. */
+  /* ── 끊김 없는 이어 읽기 + 피치 보존 배속 — 단일 <audio> 요소를 재사용하고 preservesPitch=true로
+     속도를 높여도 목소리 톤·음질을 유지하며, 다음 문장을 미리 합성해 문장 끝마다 곧바로 이어 붙인다. */
+  const SILENT_WAV_URL = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
   const AP = {
-    ctx: null, gain: null, active: false, gen: 0,
-    sources: [], timeline: [], schedIdx: -1, chainStart: 0, startOffset: 0,
-    tick: null, playingIdx: -1, fillingGen: -1, rateApplied: 0
+    el: null, active: false, gen: 0, idx: -1, curUrl: '', unlocked: false, playingIdx: -1
   };
   let apEntryHook = null;
 
-  function apCtx() {
-    if (AP.ctx) return AP.ctx;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    try {
-      AP.ctx = new AC();
-      AP.gain = AP.ctx.createGain();
-      AP.gain.gain.value = 1;
-      AP.gain.connect(AP.ctx.destination);
-    } catch (e) { AP.ctx = null; }
-    return AP.ctx;
+  function apEl() {
+    if (AP.el) return AP.el;
+    const el = new Audio();
+    el.preload = 'auto';
+    el.preservesPitch = true;
+    el.mozPreservesPitch = true;
+    el.webkitPreservesPitch = true;
+    AP.el = el;
+    return el;
   }
-  async function apDecode(buf) {
-    const ctx = apCtx();
-    if (!ctx) return null;
+  function apUnlock() {
+    const el = apEl();
+    if (AP.unlocked) return true;
     try {
-      return await new Promise((res, rej) => { ctx.decodeAudioData(buf.slice(0), res, rej); });
-    } catch (e) { return null; }
-  }
-  function apTrim() {
-    const ctx = AP.ctx;
-    if (!ctx) return;
-    const t = ctx.currentTime;
-    if (AP.timeline.length > 24) AP.timeline = AP.timeline.filter((s) => s.end > t - 2);
-    if (AP.sources.length > 24) AP.sources = AP.sources.filter((s) => s.end > t - 2);
+      el.muted = true;
+      el.src = SILENT_WAV_URL;
+      const p = el.play();
+      if (p && p.then) {
+        p.then(() => {
+          AP.unlocked = true;
+          try { if (el.src === SILENT_WAV_URL) el.pause(); } catch (e) {}
+          el.muted = false;
+        }).catch(() => { el.muted = false; });
+      } else {
+        AP.unlocked = true;
+        el.muted = false;
+      }
+    } catch (e) { el.muted = false; }
+    return true;
   }
   function apStop() {
     AP.gen++;
     AP.active = false;
-    AP.schedIdx = -1;
+    AP.idx = -1;
     AP.playingIdx = -1;
-    AP.startOffset = 0;
-    AP.timeline.length = 0;
-    AP.sources.forEach((s) => {
-      try { s.src.stop(0); } catch (e) {}
-      try { s.src.disconnect(); } catch (e) {}
-    });
-    AP.sources.length = 0;
-    if (AP.tick) { clearInterval(AP.tick); AP.tick = null; }
-  }
-  function apGaps() {
-    const out = [];
-    for (let k = 1; k < AP.timeline.length; k++) {
-      out.push(Math.round((AP.timeline[k].start - AP.timeline[k - 1].end) * 1000));
+    AP.curUrl = '';
+    if (AP.el) {
+      AP.el.onended = null;
+      AP.el.onerror = null;
+      AP.el.onplay = null;
+      try { AP.el.pause(); } catch (e) {}
+      try { AP.el.removeAttribute('src'); AP.el.load(); } catch (e) {}
     }
-    return out;
   }
-  async function apFill(gen) {
-    if (AP.fillingGen === gen) return;
-    AP.fillingGen = gen;
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator) || !R.doc) return;
     try {
-      while (gen === AP.gen) {
-        const i = AP.schedIdx;
-        if (i < 0 || i >= R.segs.length) break;
-        const ctx = AP.ctx;
-        if (!ctx) break;
-        if (AP.timeline.length && AP.chainStart - ctx.currentTime > 25) break;
-        const ent = apEntry(i);
-        if (!ent) break;
-        if (!ent.buf) {
-          if (ent.failed) { apFail(i, ent.err); return; }
-          try { await ent.promise; } catch (e) {}
-          if (gen !== AP.gen) return;
-          if (!ent.buf) { apFail(i, ent.err); return; }
-        }
-        const src = ctx.createBufferSource();
-        src.buffer = ent.buf;
-        const rate = clamp(S.rate, 0.25, 4);
-        AP.rateApplied = rate;
-        src.playbackRate.value = rate;
-        src.connect(AP.gain);
-        const offset = AP.startOffset > 0 ? Math.min(AP.startOffset, Math.max(0, ent.buf.duration - 0.05)) : 0;
-        AP.startOffset = 0;
-        const start = Math.max(AP.chainStart, ctx.currentTime + 0.02);
-        try { src.start(start, offset); } catch (e) { apFail(i, e); return; }
-        const dur = Math.max(0.05, (ent.buf.duration - offset) / rate);
-        const item = { src: src, i: i, start: start, end: start + dur, rate: rate };
-        AP.sources.push(item);
-        AP.timeline.push(item);
-        AP.chainStart = item.end;
-        AP.schedIdx = i + 1;
-        aiPrefetch(i);
-        apTrim();
-      }
-    } finally {
-      if (AP.fillingGen === gen) AP.fillingGen = -1;
-    }
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: R.doc.title || 'SayText',
+        artist: 'SayText · 무료 AI',
+        album: (R.idx + 1) + ' / ' + R.segs.length + ' 문장'
+      });
+      navigator.mediaSession.setActionHandler('play', () => { if (R.paused) togglePlay(); });
+      navigator.mediaSession.setActionHandler('pause', () => { if (R.playing && !R.paused) togglePlay(); });
+      navigator.mediaSession.setActionHandler('previoustrack', () => jump(-1));
+      navigator.mediaSession.setActionHandler('nexttrack', () => jump(1));
+    } catch (e) {}
   }
   function apFail(i, err) {
     const label = engineKind() === 'ond' ? '무료 AI' : '서버 AI';
@@ -904,85 +873,93 @@
     stopPlayback(false);
     toast(label + ' 음성을 만들지 못해 멈췄어요. 잠시 뒤 다시 재생해 주세요.' + detail, 4400);
   }
-  function apTickStart(gen) {
-    if (AP.tick) { clearInterval(AP.tick); AP.tick = null; }
-    AP.tick = setInterval(() => {
-      if (gen !== AP.gen || !AP.ctx) return;
-      const t = AP.ctx.currentTime;
-      let cur = null;
-      for (let k = AP.timeline.length - 1; k >= 0; k--) {
-        if (AP.timeline[k].start <= t + 0.006) { cur = AP.timeline[k]; break; }
-      }
-      if (cur && cur.i !== AP.playingIdx) {
-        AP.playingIdx = cur.i;
-        R.idx = cur.i;
-        ensureRendered(cur.i);
-        highlight(cur.i, -1);
-        saveDocPos();
-      }
-      const last = AP.timeline[AP.timeline.length - 1];
-      if (last && AP.schedIdx >= R.segs.length && t > last.end + 0.15) { stopPlayback(true); return; }
-      /* 예약된 음성이 얼마 안 남았으면 다음 문장을 이어서 예약한다 */
-      if (AP.schedIdx < R.segs.length && AP.chainStart - t < 18) apFill(gen);
-      if (!AP.timeline.length && R.playing && !R.paused) {
-        if (engineKind() === 'ond') {
-          if (!OND.ready) {
-            if (!/^(모델|캐시|목소리)/.test(OND.status || '')) setOndStatus('모델 준비…');
-          } else if (!/^(AI \d+\/|캐시|목소리)/.test(OND.status || '')) {
-            setOndStatus('만드는 중…');
-          }
-        }
-        else setAiStatus('만드는 중…');
-      } else if (AP.timeline.length) {
-        if (engineKind() === 'ond' && OND.status) setOndStatus('');
-        else if (engineKind() === 'srv' && AI.status) setAiStatus('');
-      }
-    }, 90);
-  }
-  async function apPlay(i, opts) {
-    const ctx = apCtx();
-    if (!ctx) return false;
-    try {
-      if (ctx.state !== 'running') await ctx.resume();
-    } catch (e) {}
-    if (ctx.state !== 'running') {
-      await new Promise((r) => setTimeout(r, 160));
-      try { await ctx.resume(); } catch (e) {}
+  async function apPlayIndex(i, gen) {
+    if (gen !== AP.gen || !R.playing) return;
+    if (i < 0 || i >= R.segs.length) {
+      stopPlayback(true);
+      return;
     }
-    if (ctx.state !== 'running') return false;
+    AP.idx = i;
+    AP.playingIdx = i;
+    R.idx = i;
+    ensureRendered(i);
+    highlight(i, -1);
+    saveDocPos();
+    updatePlayUI();
+    aiPrefetch(i);
+    const ent = apEntry(i);
+    if (!ent) { stopPlayback(true); return; }
+    if (!ent.url) {
+      if (ent.failed) { apFail(i, ent.err); return; }
+      setOndStatus(OND.ready ? '만드는 중…' : '모델 준비…');
+      try { await ent.promise; } catch (e) {}
+      if (gen !== AP.gen || !R.playing) return;
+      if (!ent.url) { apFail(i, ent.err); return; }
+    }
+    if (R.paused) return;
+    const el = apEl();
+    el.onended = null;
+    el.onerror = null;
+    el.muted = false;
+    el.preservesPitch = true;
+    el.mozPreservesPitch = true;
+    el.webkitPreservesPitch = true;
+    el.playbackRate = clamp(S.rate, 0.5, 3.0);
+    AP.curUrl = ent.url;
+    el.src = ent.url;
+    el.onended = () => {
+      if (gen !== AP.gen || !R.playing || R.paused) return;
+      apPlayIndex(i + 1, gen);
+    };
+    el.onerror = () => {
+      if (gen !== AP.gen || !R.playing) return;
+      apFail(i, new Error('오디오 재생 오류'));
+    };
+    setOndStatus('');
+    updateMediaSession();
+    try {
+      await el.play();
+      AP.unlocked = true;
+    } catch (e) {
+      if (gen !== AP.gen || !R.playing) return;
+      /* 잠깐 대기 후 1회 재시도 */
+      await new Promise((r) => setTimeout(r, 120));
+      if (gen !== AP.gen || !R.playing) return;
+      try {
+        await el.play();
+        AP.unlocked = true;
+      } catch (e2) {
+        apFail(i, e2);
+      }
+    }
+  }
+  async function apPlay(i) {
     apStop();
     const gen = AP.gen;
     AP.active = true;
-    AP.chainStart = ctx.currentTime + 0.02;
-    AP.schedIdx = i;
-    AP.startOffset = (opts && opts.offset) || 0;
-    AP.playingIdx = -1;
-    apTickStart(gen);
-    apFill(gen);
+    AP.idx = i;
+    apPlayIndex(i, gen);
     return true;
   }
   function apPause() {
-    const ctx = AP.ctx;
-    if (ctx && ctx.state === 'running') { const p = ctx.suspend(); if (p && p.catch) p.catch(() => {}); }
+    if (AP.el && !AP.el.paused) { try { AP.el.pause(); } catch (e) {} }
   }
   function apResume() {
-    const ctx = AP.ctx;
-    if (ctx && ctx.state === 'suspended') { const p = ctx.resume(); if (p && p.catch) p.catch(() => {}); }
+    if (AP.el) {
+      AP.el.preservesPitch = true;
+      AP.el.mozPreservesPitch = true;
+      AP.el.webkitPreservesPitch = true;
+      AP.el.playbackRate = clamp(S.rate, 0.5, 3.0);
+      const p = AP.el.play();
+      if (p && p.catch) p.catch(() => {});
+    }
   }
   function apRateChange() {
-    if (!AP.active || !AP.ctx) return;
-    const ctx = AP.ctx;
-    const t = ctx.currentTime;
-    let cur = null;
-    for (let k = AP.timeline.length - 1; k >= 0; k--) {
-      if (AP.timeline[k].start <= t) { cur = AP.timeline[k]; break; }
-    }
-    const wasPaused = R.paused;
-    const i = cur ? cur.i : R.idx;
-    const offset = cur ? Math.max(0, (t - cur.start) * cur.rate) : 0;
-    apPlay(i, { offset: offset }).then(() => {
-      if (wasPaused) { apPause(); R.paused = true; updatePlayUI(); }
-    });
+    if (!AP.el) return;
+    AP.el.preservesPitch = true;
+    AP.el.mozPreservesPitch = true;
+    AP.el.webkitPreservesPitch = true;
+    AP.el.playbackRate = clamp(S.rate, 0.5, 3.0);
   }
   function apEntry(i) {
     if (apEntryHook) return apEntryHook(i);
@@ -1016,6 +993,10 @@
     cache.forEach((ent, key) => {
       if (cache.size <= max) return;
       if (ent && typeof ent.i === 'number' && Math.abs(ent.i - keep) <= 4) return;
+      if (ent && ent.url && ent.url !== AP.curUrl) {
+        try { URL.revokeObjectURL(ent.url); } catch (e) {}
+        ent.url = '';
+      }
       cache.delete(key);
     });
   }
@@ -1068,9 +1049,8 @@
     R.playing = true;
     R.paused = false;
     const my = ++speakId;
-    /* 모델 준비를 기다리기 전에 사용자 클릭 제스처 안에서 AudioContext 잠금을 먼저 풀어 둔다. */
-    const preCtx = apCtx();
-    if (preCtx && preCtx.state !== 'running') { try { preCtx.resume().catch(() => {}); } catch (e) {} }
+    /* 모델 준비를 기다리기 전에 사용자 클릭 제스처 안에서 오디오 재생 잠금을 먼저 풀어 둔다. */
+    apUnlock();
     if (k === 'ond') { ondDropPrefetch(); setOndStatus(OND.ready ? '만드는 중…' : '모델 준비…'); }
     else setAiStatus('준비…');
     updatePlayUI();
@@ -1323,8 +1303,8 @@
       }
       if (m.type === 'step') {
         OND.step = m;
-        /* 이미 다음 문장이 예약돼 있으면 진행 표시로 화면을 다시 그리지 않는다 */
-        if (!AP.timeline.length) { setOndStatus('AI ' + m.step + '/' + m.total); updatePlayUI(); }
+        /* 이미 재생 중인 문장이 있으면 진행 표시로 화면을 다시 그리지 않는다 */
+        if (!AP.el || AP.el.paused) { setOndStatus('AI ' + m.step + '/' + m.total); updatePlayUI(); }
         return;
       }
       const waiter = OND.waiters.get(m.id);
@@ -1635,7 +1615,7 @@
   }
   function ondEntry(i, isPrefetch) {
     const key = ondKey(i);
-    if (!key) return { i: i, buf: null, promise: null, failed: true, err: null, text: '' };
+    if (!key) return { i: i, url: '', promise: null, failed: true, err: null, text: '' };
     let ent = OND.cache.get(key);
     if (ent) {
       /* 이미 prefetch로 대기 중이던 문장을 지금 당장 읽어야 하면 우선순위를 끌어올린다 */
@@ -1643,27 +1623,20 @@
       return ent;
     }
     const seg = R.segs[i];
-    ent = { i: i, buf: null, promise: null, failed: false, err: null, text: seg.text, pendingJob: null };
+    ent = { i: i, url: '', promise: null, failed: false, err: null, text: seg.text, pendingJob: null };
     ent.promise = (async () => {
       const akey = audioKey(seg);
       if (S.offlineCache !== false && akey) {
         const hit = await audioCacheGet(akey);
         if (hit && hit.byteLength > 44) {
-          const c0 = apCtx();
-          if (c0) {
-            try {
-              const b = await c0.decodeAudioData(hit.slice(0));
-              ent.buf = b;
-              ent.sr = b.sampleRate;
-              ent.fromCache = true;
-              return ent;
-            } catch (e) {}
-          }
+          ent.url = URL.createObjectURL(new Blob([hit], { type: 'audio/wav' }));
+          ent.fromCache = true;
+          return ent;
         }
       }
-      if (!isPrefetch && !AP.timeline.length) setOndStatus('목소리 준비…');
+      if (!isPrefetch && (!AP.el || AP.el.paused)) setOndStatus('목소리 준비…');
       const styleData = await stDownloadJson(ST_REPO + '/voice_styles/' + S.ondVoice + '.json').catch(() => null);
-      if (!isPrefetch && !AP.timeline.length) setOndStatus('만드는 중…');
+      if (!isPrefetch && (!AP.el || AP.el.paused)) setOndStatus('만드는 중…');
       const res = await new Promise((resolve, reject) => {
         const job = { payload: { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8, styleData: styleData }, prefetch: !!isPrefetch, resolve: resolve, reject: reject };
         ent.pendingJob = () => {
@@ -1687,17 +1660,15 @@
       ent.pendingJob = null;
       const pcm = new Float32Array(res.pcm);
       const sr = res.sr || 44100;
-      const ctx = apCtx();
-      if (ctx && pcm.length) {
-        const b = ctx.createBuffer(1, pcm.length, sr);
-        if (b.copyToChannel) b.copyToChannel(pcm, 0); else b.getChannelData(0).set(pcm);
-        ent.buf = b;
+      if (pcm.length) {
+        const wavBlob = pcmWav(pcm, sr);
+        ent.url = URL.createObjectURL(wavBlob);
+        if (S.offlineCache !== false && akey) {
+          try { audioCachePut(akey, wavBlob); } catch (e) {}
+        }
       }
       ent.pcm = pcm;
       ent.sr = sr;
-      if (S.offlineCache !== false && akey && pcm.length) {
-        try { audioCachePut(akey, pcmWav(pcm, sr)); } catch (e) {}
-      }
       return ent;
     })();
     ent.promise.catch((e) => {
@@ -4041,11 +4012,11 @@
       },
       ap: {
         active: AP.active,
-        state: AP.ctx ? AP.ctx.state : 'none',
-        schedIdx: AP.schedIdx,
+        state: AP.el ? (AP.el.paused ? 'paused' : 'playing') : 'none',
+        idx: AP.idx,
         playingIdx: AP.playingIdx,
-        scheduled: AP.timeline.length,
-        gapsMs: apGaps()
+        rate: AP.el ? AP.el.playbackRate : S.rate,
+        preservesPitch: AP.el ? AP.el.preservesPitch : true
       },
       voiceLock: Object.keys(R.voiceLock || {}).map((k) => k + '=' + ((R.voiceLock[k] && R.voiceLock[k].name) || '기본')),
       skip: { on: !!S.skipJunk, parens: S.skipParens !== false, urls: S.skipUrls !== false, nums: S.skipNumLines !== false },
@@ -4075,11 +4046,11 @@
     });
     window.__saytextPipeProbe = () => ({
       active: AP.active,
-      state: AP.ctx ? AP.ctx.state : 'none',
-      schedIdx: AP.schedIdx,
+      state: AP.el ? (AP.el.paused ? 'paused' : 'playing') : 'none',
+      idx: AP.idx,
       playingIdx: AP.playingIdx,
-      timeline: AP.timeline.map((s) => ({ i: s.i, start: Math.round(s.start * 1000) / 1000, end: Math.round(s.end * 1000) / 1000, rate: s.rate })),
-      gapsMs: apGaps()
+      rate: AP.el ? AP.el.playbackRate : S.rate,
+      preservesPitch: AP.el ? AP.el.preservesPitch : true
     });
     /* 예약 재생 점검 — 합성 대신 신음(Sine)으로 문장을 만들어 문장 사이 공백(ms)을 재 본다. */
     window.__saytextPipeTest = async (n, genMs, sec) => {
