@@ -3774,6 +3774,52 @@
     if ($('btnSetWav')) $('btnSetWav').addEventListener('click', () => { switchView('read'); exportOndWav('all'); });
     updateAudioCacheInfo();
 
+    // 온디바이스 무료 AI 설정
+    renderOndControls();
+    ondModelsCached().then((ok) => {
+      if (ok && OND.state === 'idle') { OND.state = 'cached'; renderOndStatus(); }
+    });
+    if ($('setOndVoice')) $('setOndVoice').addEventListener('change', (e) => setOndVoice(e.target.value));
+    if ($('setOndSteps')) $('setOndSteps').addEventListener('change', (e) => {
+      S.ondSteps = Number(e.target.value) === 4 ? 4 : 8;
+      saveSettings();
+      clearOndAudioCache();
+      toast('음질 단계 ' + S.ondSteps + '단계');
+      if (engineKind() === 'ond') restartIfPlaying();
+    });
+    if ($('setOndGpu')) $('setOndGpu').addEventListener('change', (e) => {
+      S.ondGpu = e.target.checked;
+      saveSettings();
+      toast(S.ondGpu ? '다음에 모델을 열 때 GPU를 먼저 시도해요' : 'CPU로 계산해요');
+    });
+    if ($('btnOndLoad')) $('btnOndLoad').addEventListener('click', async () => {
+      try { await ondPrepare(true); toast('무료 AI 준비 완료'); } catch (e) { toast('모델을 열지 못했어요: ' + ((e && e.message) || '오류'), 3600); }
+    });
+    if ($('btnOndClear')) $('btnOndClear').addEventListener('click', async () => {
+      await ondClearModels();
+      toast('받아 둔 모델을 지웠어요 (약 398MB 확보)');
+    });
+    if ($('btnOndPreview')) $('btnOndPreview').addEventListener('click', () => {
+      speakPhrase('안녕하세요. 이 목소리로 책을 읽어 드릴게요. 오늘은 날씨가 좋네요.');
+    });
+
+    // 가로 바 · 목소리 칩 · 속도
+    renderEngineUI();
+    renderLandVoice();
+    renderLandRate();
+    if ($('lbPlay')) $('lbPlay').addEventListener('click', togglePlay);
+    if ($('lbPrev')) $('lbPrev').addEventListener('click', () => jump(-1));
+    if ($('lbNext')) $('lbNext').addEventListener('click', () => jump(1));
+    if ($('lbRate')) $('lbRate').addEventListener('change', (e) => setRate(Number(e.target.value)));
+    if ($('lbVoice')) $('lbVoice').addEventListener('change', (e) => {
+      applyVoiceChoice(e.target.value);
+      renderLandVoice();
+    });
+    if ($('btnEngineChip')) $('btnEngineChip').addEventListener('click', openVoiceSheet);
+    if ($('pEngine')) $('pEngine').addEventListener('click', openVoiceSheet);
+    if ($('pRate')) $('pRate').addEventListener('click', openRateSheet);
+    if ($('btnFilePicker')) $('btnFilePicker').addEventListener('click', openFilePicker);
+
     // tts settings
     $('setTtsModel').value = S.tts.model;
     if (!$('setTtsModel').value) { S.tts.model = 'tts-1'; $('setTtsModel').value = 'tts-1'; saveSettings(); }
@@ -4027,7 +4073,7 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.3.1 (v33)</dd>' +
+      '<dt>버전</dt><dd>1.3.2 (v34)</dd>' +
       '<dt>읽기 목소리</dt><dd>무료 AI (기기 안)</dd>' +
       '<dt>모델</dt><dd>' + (OND.ready ? '준비됨' : (OND.state === 'cached' ? '받아 둠' : '받지 않음')) + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +

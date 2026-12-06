@@ -14,7 +14,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./styles.css?v=33">
+<link rel="stylesheet" href="./styles.css?v=34">
 </head>
 <body>
 
@@ -400,12 +400,14 @@
   <button class="p-btn big" id="pPlay" title="재생/일시정지">▶</button>
   <button class="p-btn" id="pNext" title="다음 문장">⏭</button>
   <div class="p-info">
-    <div class="p-title" id="pTitle">—</div>
+    <div class="p-top">
+      <div class="p-title" id="pTitle">—</div>
+      <button class="p-pill p-queue" id="pQueue" title="대기열" hidden>다음 0</button>
+    </div>
     <div class="p-sub">
       <button class="p-pill p-engine" id="pEngine" title="읽기 목소리 바꾸기">무료 AI</button>
       <span id="pCount">0 / 0</span>
       <button class="p-pill p-rate" id="pRate" title="속도 바꾸기">1.0x</button>
-      <button class="p-pill p-queue" id="pQueue" title="대기열" hidden>대기 0</button>
     </div>
   </div>
   <button class="p-btn" id="pSleep" title="취침 타이머">⏱</button>
@@ -442,6 +444,6 @@ window.addEventListener('error', function (e) {
   d.textContent = '오류: ' + (e.message || '') + ' @' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || '');
 });
 </script>
-<script src="./app.js?v=33"></script>
+<script src="./app.js?v=34"></script>
 </body>
 </html>

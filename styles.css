@@ -599,8 +599,10 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .p-btn:active { transform: scale(.93); }
 .p-info { flex: 1; min-width: 0; padding: 0 6px; }
-.p-title { font-size: 12.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.p-sub { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--text-mute); margin-top: 3px; overflow: hidden; }
+.p-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.p-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.p-sub { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--text-mute); margin-top: 3px; white-space: nowrap; overflow: hidden; }
+.p-sub > * { flex: none; }
 .p-pill {
   border: 0;
   background: var(--bg-elev2);
@@ -622,7 +624,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .p-engine { color: var(--text-dim); }
 .p-engine:empty { display: none; }
-.p-queue { color: var(--accent); background: var(--accent-soft); }
+.p-queue { color: var(--accent); background: var(--accent-soft); font-size: 10px; padding: 1px 7px; }
 #pCount { font-variant-numeric: tabular-nums; }
 
 /* ─────────── tab bar ─────────── */
