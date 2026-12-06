@@ -898,15 +898,17 @@
     }
     if (R.paused) return;
     const el = apEl();
+    const rate = clamp(S.rate, 0.5, 3.0);
     el.onended = null;
     el.onerror = null;
     el.muted = false;
+    AP.curUrl = ent.url;
+    el.src = ent.url;
+    el.defaultPlaybackRate = rate;
+    el.playbackRate = rate;
     el.preservesPitch = true;
     el.mozPreservesPitch = true;
     el.webkitPreservesPitch = true;
-    el.playbackRate = clamp(S.rate, 0.5, 3.0);
-    AP.curUrl = ent.url;
-    el.src = ent.url;
     el.onended = () => {
       if (gen !== AP.gen || !R.playing || R.paused) return;
       apPlayIndex(i + 1, gen);
@@ -956,10 +958,12 @@
   }
   function apRateChange() {
     if (!AP.el) return;
+    const rate = clamp(S.rate, 0.5, 3.0);
     AP.el.preservesPitch = true;
     AP.el.mozPreservesPitch = true;
     AP.el.webkitPreservesPitch = true;
-    AP.el.playbackRate = clamp(S.rate, 0.5, 3.0);
+    AP.el.defaultPlaybackRate = rate;
+    AP.el.playbackRate = rate;
   }
   function apEntry(i) {
     if (apEntryHook) return apEntryHook(i);
