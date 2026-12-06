@@ -481,6 +481,7 @@
     updateReadProgress();
     showPlayer(true);
     if (opts.autoplay) speakAt(R.idx);
+    else warmCurrentVoice();
     saveLastSession();
   }
   function docMetaLine() {
@@ -816,7 +817,7 @@
     apStop();
     const gen = AP.gen;
     AP.active = true;
-    AP.chainStart = ctx.currentTime + 0.08;
+    AP.chainStart = ctx.currentTime + 0.02;
     AP.schedIdx = i;
     AP.startOffset = (opts && opts.offset) || 0;
     AP.playingIdx = -1;
@@ -1873,12 +1874,25 @@
       speakAt(at);
     } else if (R.doc && R.playing) {
       stopPlayback(false);
+      warmCurrentVoice();
+    } else {
+      warmCurrentVoice();
+    }
+  }
+  function warmCurrentVoice() {
+    if (!R.doc || !R.segs || !R.segs.length) return;
+    if (engineKind() === 'ond' && (OND.state === 'ready' || OND.state === 'cached')) {
+      const from = Math.max(0, R.idx || 0);
+      for (let j = from; j <= Math.min(from + 2, R.segs.length - 1); j++) {
+        ondEntry(j);
+      }
     }
   }
   function clearAiCache() { AI.cache.clear(); }
   function clearOndAudioCache() { OND.cache.clear(); }
   function restartIfPlaying() {
     if (R.doc && R.playing && !R.paused) { const at = R.idx; stopPlayback(false); speakAt(at); }
+    else warmCurrentVoice();
   }
   function applyVoiceChoice(value) {
     if (!value) return;
