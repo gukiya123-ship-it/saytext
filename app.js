@@ -926,8 +926,11 @@
       if (AP.schedIdx < R.segs.length && AP.chainStart - t < 18) apFill(gen);
       if (!AP.timeline.length && R.playing && !R.paused) {
         if (engineKind() === 'ond') {
-          if (!OND.ready) setOndStatus('모델 준비…');
-          else if (!/^AI \d+\//.test(OND.status || '')) setOndStatus('만드는 중…');
+          if (!OND.ready) {
+            if (!/^(모델|캐시|목소리)/.test(OND.status || '')) setOndStatus('모델 준비…');
+          } else if (!/^(AI \d+\/|캐시|목소리)/.test(OND.status || '')) {
+            setOndStatus('만드는 중…');
+          }
         }
         else setAiStatus('만드는 중…');
       } else if (AP.timeline.length) {
@@ -1126,7 +1129,19 @@
     function post(m, t) { self.postMessage(m, t || []); }
     function mask(n) { var a = new Float32Array(n); a.fill(1); return a; }
 
-    async function init(gpu) {
+    async function fetchJsonWithTimeout(url, ms) {
+      var ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var t = ac ? setTimeout(function () { ac.abort(); }, ms || 12000) : null;
+      try {
+        var r = await fetch(url, ac ? { signal: ac.signal } : undefined);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return await r.json();
+      } finally {
+        if (t) clearTimeout(t);
+      }
+    }
+
+    async function init(gpu, cfgData, idxData) {
       if (!ort) {
         importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/ort.webgpu.min.js');
         ort = self.ort;
@@ -1136,8 +1151,8 @@
       if (gpu) {
         if (!(self.navigator && self.navigator.gpu)) throw new Error('이 브라우저에는 WebGPU가 없어요');
       }
-      cfg = await (await fetch(BASE + '/onnx/tts.json')).json();
-      indexer = await (await fetch(BASE + '/onnx/unicode_indexer.json')).json();
+      cfg = cfgData || await fetchJsonWithTimeout(BASE + '/onnx/tts.json', 12000);
+      indexer = idxData || await fetchJsonWithTimeout(BASE + '/onnx/unicode_indexer.json', 12000);
       backend = gpu ? 'webgpu' : 'wasm';
       sessions = {};
     }
@@ -1146,11 +1161,9 @@
       sessions[key] = await ort.InferenceSession.create(new Uint8Array(bytes), { executionProviders: [ep] });
     }
 
-    async function loadStyle(voice) {
+    async function loadStyle(voice, styleData) {
       if (styles[voice]) return styles[voice];
-      var res = await fetch(BASE + '/voice_styles/' + voice + '.json');
-      if (!res.ok) throw new Error('목소리 파일을 받지 못했어요');
-      var st = await res.json();
+      var st = styleData || await fetchJsonWithTimeout(BASE + '/voice_styles/' + voice + '.json', 12000);
       styles[voice] = {
         ttl: new ort.Tensor('float32', new Float32Array(st.style_ttl.data.flat(Infinity)), st.style_ttl.dims),
         dp: new ort.Tensor('float32', new Float32Array(st.style_dp.data.flat(Infinity)), st.style_dp.dims)
@@ -1235,11 +1248,11 @@
       return new Float32Array(voc.wav_tts.data);
     }
 
-    async function speak(id, text, lang, voice, steps) {
+    async function speak(id, text, lang, voice, steps, styleData) {
       try {
         if (!sessions.vector_estimator) throw new Error('모델이 아직 준비되지 않았어요');
-        var style = await loadStyle(voice);
-        var maxLen = (lang === 'ko' || lang === 'ja') ? 120 : 300;
+        var style = await loadStyle(voice, styleData);
+        var maxLen = (lang === 'ko' || lang === 'ja') ? 65 : 180;
         var pieces = chunkText(text, maxLen);
         var sr = cfg.ae.sample_rate;
         var gap = Math.floor(0.25 * sr);
@@ -1266,7 +1279,7 @@
       var m = ev.data || {};
       if (m.type === 'init') {
         chain = chain.then(function () {
-          return init(!!m.gpu).then(
+          return init(!!m.gpu, m.cfgData, m.idxData).then(
             function () { post({ type: 'ready', id: m.id, backend: backend }); },
             function (e) { post({ type: 'error', id: m.id, message: (e && e.message) || String(e) }); }
           );
@@ -1279,7 +1292,7 @@
           );
         });
       } else if (m.type === 'speak') {
-        chain = chain.then(function () { return speak(m.id, m.text, m.lang, m.voice, m.steps); });
+        chain = chain.then(function () { return speak(m.id, m.text, m.lang, m.voice, m.steps, m.styleData); });
       }
     };
   }
@@ -1425,14 +1438,24 @@
     if (cache) { try { await cache.put(url, new Response(blob)); } catch (e) {} }
     return new Uint8Array(await blob.arrayBuffer());
   }
+  const ST_JSON_MEM = new Map();
+  async function stDownloadJson(url) {
+    if (ST_JSON_MEM.has(url)) return ST_JSON_MEM.get(url);
+    const bytes = await stDownload(url);
+    const obj = JSON.parse(new TextDecoder().decode(bytes));
+    ST_JSON_MEM.set(url, obj);
+    return obj;
+  }
   async function ondLoadAll() {
     const wantGpu = !!(S.ondGpu && navigator.gpu);
     const eps = wantGpu ? ['webgpu', 'wasm'] : ['wasm'];
     let lastErr = null;
+    const cfgData = await stDownloadJson(ST_REPO + '/onnx/tts.json').catch(() => null);
+    const idxData = await stDownloadJson(ST_REPO + '/onnx/unicode_indexer.json').catch(() => null);
     for (const ep of eps) {
       try {
         ondResetWorker();
-        await ondCall('init', { gpu: ep === 'webgpu' });
+        await ondCall('init', { gpu: ep === 'webgpu', cfgData: cfgData, idxData: idxData });
         let acc = 0;
         for (const f of ST_FILES) {
           const base = acc;
@@ -1638,8 +1661,11 @@
           }
         }
       }
+      if (!isPrefetch && !AP.timeline.length) setOndStatus('목소리 준비…');
+      const styleData = await stDownloadJson(ST_REPO + '/voice_styles/' + S.ondVoice + '.json').catch(() => null);
+      if (!isPrefetch && !AP.timeline.length) setOndStatus('만드는 중…');
       const res = await new Promise((resolve, reject) => {
-        const job = { payload: { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8 }, prefetch: !!isPrefetch, resolve: resolve, reject: reject };
+        const job = { payload: { text: seg.text, lang: seg.lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 8, styleData: styleData }, prefetch: !!isPrefetch, resolve: resolve, reject: reject };
         ent.pendingJob = () => {
           job.prefetch = false;
           const curIdx = OND.queue.indexOf(job);
@@ -4120,7 +4146,16 @@
     // service worker
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
+        let refreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (refreshing || sessionStorage.getItem('saytext.sw.reloaded') === '36') return;
+          refreshing = true;
+          sessionStorage.setItem('saytext.sw.reloaded', '36');
+          location.reload();
+        });
+        navigator.serviceWorker.register('./sw.js').then((reg) => {
+          try { reg.update(); } catch (e) {}
+        }).catch(() => {});
       });
     }
 
@@ -4157,7 +4192,7 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.3.3 (v35)</dd>' +
+      '<dt>버전</dt><dd>1.3.4 (v36)</dd>' +
       '<dt>읽기 목소리</dt><dd>무료 AI (기기 안)</dd>' +
       '<dt>모델</dt><dd>' + (OND.ready ? '준비됨' : (OND.state === 'cached' ? '받아 둠' : '받지 않음')) + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
