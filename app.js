@@ -1858,7 +1858,25 @@
     window.scrollTo({ top: 0 });
     if (name === 'lib') refreshLibrary();
     if (name === 'import') refreshRecent();
-    if (name === 'set') updateAudioCacheInfo();
+    if (name === 'set') { updateAudioCacheInfo(); syncSettingsUI(); }
+  }
+
+  /* 브라우저가 폼 상태를 복원하면 저장값과 화면이 어긋날 수 있어, 설정 화면을 열 때마다 저장값으로 맞춘다. */
+  function syncSettingsUI() {
+    if ($('setFocus')) $('setFocus').checked = !!S.focus;
+    if ($('setAutoScroll')) $('setAutoScroll').checked = !!S.autoScroll;
+    if ($('setWordHL')) $('setWordHL').checked = !!S.wordHL;
+    if ($('setSkipJunk')) $('setSkipJunk').checked = !!S.skipJunk;
+    if ($('setSkipParens')) $('setSkipParens').checked = S.skipParens !== false;
+    if ($('setSkipUrls')) $('setSkipUrls').checked = S.skipUrls !== false;
+    if ($('setSkipNums')) $('setSkipNums').checked = S.skipNumLines !== false;
+    const box = $('skipOpts');
+    if (box) box.style.opacity = S.skipJunk ? '1' : '.45';
+    if ($('setOffline')) $('setOffline').checked = S.offlineCache !== false;
+    if ($('rateRange')) $('rateRange').value = String(S.rate);
+    if ($('rateVal')) $('rateVal').textContent = rateLabel();
+    if ($('fontRange')) $('fontRange').value = String(S.fontSize);
+    renderOndControls();
   }
 
   /* ───────────── phrases ───────────── */
@@ -3839,6 +3857,7 @@
     restoreLastSession();
     devWatchStart();
     paintLand();
+    setTimeout(syncSettingsUI, 300);
 
     const tabParam = (location.search.match(/[?&]tab=(read|import|rec|lib|set)/) || [])[1];
     if (tabParam) switchView(tabParam);
@@ -4008,7 +4027,7 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.3.0 (v32)</dd>' +
+      '<dt>버전</dt><dd>1.3.1 (v33)</dd>' +
       '<dt>읽기 목소리</dt><dd>무료 AI (기기 안)</dd>' +
       '<dt>모델</dt><dd>' + (OND.ready ? '준비됨' : (OND.state === 'cached' ? '받아 둠' : '받지 않음')) + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
