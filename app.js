@@ -96,11 +96,11 @@
     autoScroll: true,
     wordHL: false,
     fontSize: 18,
-    engine: 'dev',
+    engine: 'ond',
     readModel: DEFAULT_READ_MODEL,
     readVoice: DEFAULT_READ_VOICE[DEFAULT_READ_MODEL],
     ondVoice: 'M1',
-    ondSteps: 4,
+    ondSteps: 8,
     ondGpu: false,
     tts: DEFAULT_TTS,
     phrases: [
@@ -128,11 +128,10 @@
     /* 예전 저장값(ai/device)을 새 엔진 이름으로 옮긴다.
        'ai'는 예전 기본값이었으므로, 크레딧이 새지 않게 기기·Edge(무료)로 옮긴다. */
     if (s.engine === 'ai') s.engine = 'dev';
-    if (s.engine === 'device') s.engine = 'dev';
-    if (['srv', 'dev', 'ond'].indexOf(s.engine) < 0) s.engine = 'dev';
+    s.engine = 'ond';
     if (ST_STYLE_IDS.indexOf(s.ondVoice) < 0) s.ondVoice = 'M1';
-    /* 음질 단계 기본값을 8 → 4(빠름)로 바꿨다. 한 번만 옮기고, 그 뒤에는 사용자가 고른 값을 지킨다. */
-    if (!raw || raw.ondStepsVer !== 2) { s.ondSteps = 4; s.ondStepsVer = 2; }
+    /* 음질 단계 기본값을 8(고음질)로 복구 */
+    if (!raw || raw.ondStepsVer !== 3) { s.ondSteps = 8; s.ondStepsVer = 3; }
     else if (Number(s.ondSteps) !== 4) s.ondSteps = 8;
     s.ondGpu = !!s.ondGpu;
     if (!AI_VOICES[s.readModel]) s.readModel = DEFAULT_READ_MODEL;
@@ -952,7 +951,7 @@
     updatePlayUI();
     saveDocPos();
   }
-  function engineKind() { return (S.engine === 'ond' || S.engine === 'srv') ? 'ond' : 'dev'; }
+  function engineKind() { return 'ond'; }
   function engineLabel() {
     const k = engineKind();
     return k === 'srv' ? '서버 AI' : (k === 'ond' ? '무료 AI' : '기기·Edge');
@@ -1968,10 +1967,6 @@
       ? (OND.state === 'ready' ? '이 기기에서 바로 만들어요. 처음 문장은 몇 초 걸릴 수 있어요.' : (OND.state === 'loading' ? '모델 준비 중 ' + OND.pct + '%' : (OND.state === 'cached' ? '모델을 받아 뒀어요. 고르면 준비해서 읽어요.' : '모델(약 398MB)을 한 번 받아야 해요.')))
       : (k === 'dev' ? '크레딧 0원. 목록에 자연 음성(Edge)이 있으면 그게 가장 좋아요.' : '글자 수만큼 크레딧을 써요. 연결이 안 되면 기기 목소리로 넘어가요.');
     openSheet('<h3>목소리</h3>' +
-      '<div class="seg seg2" id="vsSeg">' +
-      '<button class="seg-btn' + (k === 'ond' ? ' active' : '') + '" data-engine="ond">무료 AI</button>' +
-      '<button class="seg-btn' + (k === 'dev' ? ' active' : '') + '" data-engine="dev">기기·Edge</button>' +
-      '</div>' +
       '<div class="vs-list">' + list + '</div>' +
       '<p class="hint" id="vsHint" style="margin-top:10px">' + esc(note) + '</p>' +
       (k === 'ond' && OND.state !== 'ready' ? '<button class="btn primary grow" id="vsOndLoad" style="margin-top:8px">' + (OND.state === 'cached' ? '지금 준비' : '모델 받기 (약 398MB)') + '</button>' : '') +
