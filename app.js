@@ -266,6 +266,7 @@
     if (v && v.length) {
       allVoices = v.slice();
       renderVoiceRows();
+      renderLandVoice();
       renderAbout();
       const badge = $('brandSub');
       if (badge && !badge.dataset.locked) badge.textContent = '음성 ' + allVoices.length + '개 준비됨';
@@ -852,7 +853,8 @@
   }
   function aiPrefetch(from) {
     if (engineKind() === 'dev') return;
-    for (let j = from + 1; j <= Math.min(from + 3, R.segs.length - 1); j++) apEntry(j);
+    const depth = engineKind() === 'ond' ? 4 : 3;
+    for (let j = from + 1; j <= Math.min(from + depth, R.segs.length - 1); j++) apEntry(j);
   }
 
   function aiKey(i) {
