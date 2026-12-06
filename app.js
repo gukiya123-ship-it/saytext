@@ -3444,14 +3444,20 @@
       };
       R.playing = true; R.paused = false;
       const ok = await apPlay(0);
-      await new Promise((r) => setTimeout(r, Math.round(n * sec * 1000 + genMs + 1400)));
-      const out = window.__saytextPipeProbe();
+      let best = { timeline: [], gapsMs: [], playingIdx: -1 };
+      for (let k = 0; k < 80; k++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const p = window.__saytextPipeProbe();
+        if (p.timeline.length > best.timeline.length) {
+          best = { timeline: p.timeline, gapsMs: p.gapsMs, playingIdx: p.playingIdx };
+        }
+        if (!AP.active) break;
+      }
       apStop();
       apEntryHook = null;
       R.segs = saved.segs; R.doc = saved.doc; R.idx = saved.idx;
       R.playing = saved.playing; R.paused = saved.paused; S.engine = saved.engine;
-      out.started = ok;
-      return out;
+      return { started: ok, scheduled: best.timeline.length, gapsMs: best.gapsMs, timeline: best.timeline, playing: best.playingIdx };
     };
     window.__saytextLib = async () => {
       try { return (await idbAll('items')).map((i) => ({ id: i.id, title: i.title, type: i.type, paras: (i.paras || []).length })); }
