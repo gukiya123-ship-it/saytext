@@ -734,3 +734,15 @@ input[type="range"]::-webkit-slider-thumb {
   .row.gap > .btn { padding: 11px 10px; font-size: 13px; }
   .reader-title-wrap h2 { max-width: 46vw; }
 }
+
+/* ─────────── 배속 표시 (위쪽) ─────────── */
+.rate-badge {
+  position: fixed; left: 50%; top: calc(env(safe-area-inset-top, 0px) + 14px);
+  transform: translate(-50%, -12px);
+  background: var(--accent, #4f7cff); color: #fff;
+  font-size: 22px; font-weight: 800; letter-spacing: .02em;
+  padding: 8px 20px; border-radius: 999px; z-index: 200;
+  box-shadow: var(--shadow); pointer-events: none;
+  opacity: 0; transition: opacity .18s ease, transform .18s ease;
+}
+.rate-badge.show { opacity: 1; transform: translate(-50%, 0); }

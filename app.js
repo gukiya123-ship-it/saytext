@@ -14,6 +14,23 @@
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
   let toastTimer = null;
+  let rateBadgeTimer = null;
+  function showRateBadge(label) {
+    let b = document.getElementById('rateBadge');
+    if (!b) {
+      b = document.createElement('div');
+      b.id = 'rateBadge';
+      b.className = 'rate-badge';
+      b.setAttribute('aria-live', 'polite');
+      document.body.appendChild(b);
+    }
+    b.textContent = label;
+    b.classList.remove('show');
+    void b.offsetWidth;
+    b.classList.add('show');
+    clearTimeout(rateBadgeTimer);
+    rateBadgeTimer = setTimeout(() => b.classList.remove('show'), 1300);
+  }
   function toast(msg, ms) {
     const t = $('toast');
     t.textContent = msg;
@@ -990,7 +1007,7 @@
   }
   function aiPrefetch(from) {
     if (engineKind() === 'dev') return;
-    const depth = engineKind() === 'ond' ? 3 : 3;
+    const depth = engineKind() === 'ond' ? 6 : 3;
     for (let j = from + 1; j <= Math.min(from + depth, R.segs.length - 1); j++) {
       if (engineKind() === 'ond') ondEntry(j, true);
       else apEntry(j);
@@ -1248,7 +1265,21 @@
         xt = new Float32Array(out.denoised_latent.data);
       }
       var voc = await sessions.vocoder.run({ latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]) });
-      return new Float32Array(voc.wav_tts.data);
+      return trimSilence(new Float32Array(voc.wav_tts.data), sr);
+    }
+
+    /* 문장 앞뒤의 무음을 잘라 문장 사이가 비지 않게 한다 (끝에 아주 짧은 여유만 남김) */
+    function trimSilence(w, sr) {
+      var th = 0.012, n = w.length, a = 0, b = n - 1;
+      while (a < n && Math.abs(w[a]) < th) a++;
+      while (b > a && Math.abs(w[b]) < th) b--;
+      if (a >= b) return w;
+      var padA = Math.floor(0.015 * sr), padB = Math.floor(0.05 * sr);
+      a = Math.max(0, a - padA); b = Math.min(n, b + 1 + padB);
+      var out = w.slice(a, b);
+      var fade = Math.min(Math.floor(0.008 * sr), out.length >> 2);
+      for (var k = 0; k < fade; k++) { var g = k / fade; out[k] *= g; out[out.length - 1 - k] *= g; }
+      return out;
     }
 
     async function speak(id, text, lang, voice, steps, styleData, speed) {
@@ -1259,7 +1290,7 @@
         var maxLen = (lang === 'ko' || lang === 'ja') ? 65 : 180;
         var pieces = chunkText(text, maxLen);
         var sr = cfg.ae.sample_rate;
-        var gap = Math.floor(0.25 * sr / speed);
+        var gap = Math.floor(0.1 * sr / speed);
         var total = 0;
         var parts = [];
         for (var p = 0; p < pieces.length; p++) {
@@ -1305,7 +1336,7 @@
 
   const OND = {
     worker: null, ready: false, state: 'idle', pct: 0, phase: '', backend: '', error: '',
-    loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 8,
+    loading: null, waiters: new Map(), seq: 0, audio: null, cache: new Map(), cacheMax: 16,
     status: '', down: false, step: null, phraseAudio: null,
     queue: [], busy: false
   };
@@ -1596,7 +1627,7 @@
   function audioKey(seg) {
     if (!seg) return '';
     const sp = ondModelSpeed(S.rate);
-    const s = 'v1|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + (sp === 1 ? '' : '|s' + sp) + '|' + seg.lang + '|' + seg.text;
+    const s = 'v2|' + S.ondVoice + '|' + (Number(S.ondSteps) || 8) + (sp === 1 ? '' : '|s' + sp) + '|' + seg.lang + '|' + seg.text;
     let h = 2166136261;
     for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return location.origin + '/__saytext_audio/' + (h >>> 0).toString(36) + '-' + s.length.toString(36);
@@ -2113,7 +2144,7 @@
     if (AI.phraseAudio || OND.phraseAudio) applyRateToPlayers();
     else if (R.playing && !R.paused && engineKind() === 'dev') speakDeviceAt(R.idx);
     else if (AP.active) apRateChange();
-    if (!silent) toast('읽기 속도 ' + rateLabel());
+    if (!silent) showRateBadge(rateLabel());
   }
   function cycleRate() {
     let idx = 0, best = Infinity;
@@ -3816,12 +3847,13 @@
       S.rate = Number(e.target.value);
       if ($('rateVal')) $('rateVal').textContent = rateLabel();
       if ($('pRate')) $('pRate').textContent = rateLabel();
+      showRateBadge(rateLabel());
     });
     $('rateRange').addEventListener('change', () => {
       saveSettings();
       if (R.playing && !R.paused && engineKind() === 'dev') speakDeviceAt(R.idx);
       else applyRateToPlayers();
-      toast('읽기 속도 ' + rateLabel());
+      showRateBadge(rateLabel());
     });
     $('rateRange').value = S.rate;
     $('rateVal').textContent = Number(S.rate).toFixed(2).replace(/0$/, '') + 'x';
