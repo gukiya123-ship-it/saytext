@@ -3879,6 +3879,21 @@
     });
     window.__saytextFilterParts = (text) => filterParts(String(text || ''));
     window.__saytextDemo = (text, title) => openDoc({ title: title || '시험 글', type: 'text', paras: textToParas(String(text || '')) }, { autoplay: false });
+    window.__saytextSeek = (i, noScroll) => {
+      if (!R.doc) return false;
+      R.idx = clamp(Number(i) || 0, 0, Math.max(0, R.segs.length - 1));
+      ensureRendered(R.idx);
+      highlight(R.idx, -1, noScroll !== false);
+      return R.idx;
+    };
+    window.__saytextSave = () => saveToLibrary(true);
+    window.__saytextRendered = () => ({
+      paras: R.renderedParas, segs: R.segs.length, idx: R.idx,
+      segTexts: R.segs.slice(0, 6).map((s) => s.text),
+      skTexts: qsa('#readerBody .sk').slice(0, 6).map((e) => e.textContent.slice(0, 40)),
+      jumpHidden: !!($('jumpNow') && $('jumpNow').hidden),
+      queue: Q.ids.slice()
+    });
     window.__saytextPipeProbe = () => ({
       active: AP.active,
       state: AP.ctx ? AP.ctx.state : 'none',
