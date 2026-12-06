@@ -927,6 +927,8 @@
       setOndStatus(OND.ready ? '만드는 중…' : '모델 준비…');
       try { await ent.promise; } catch (e) {}
       if (gen !== AP.gen || !R.playing) return;
+      /* 목소리·속도 변경으로 대기열에서 빠진 문장이면 새 설정으로 곧바로 다시 만든다 */
+      if (!ent.url && !ent.failed) { apPlayIndex(i, gen); return; }
       if (!ent.url) { apFail(i, ent.err); return; }
     }
     if (R.paused) return;
@@ -993,6 +995,7 @@
   function apRateChange() {
     if (!AP.el) return;
     const rate = apPlayRate(AP.curEnt);
+    if (engineKind() === 'ond' && AP.lastSpeed !== ondModelSpeed(S.rate)) { AP.lastSpeed = ondModelSpeed(S.rate); ondDropAll(); }
     AP.el.preservesPitch = true;
     AP.el.mozPreservesPitch = true;
     AP.el.webkitPreservesPitch = true;
@@ -1569,6 +1572,7 @@
     OND.loading = ondLoadAll().then(() => {
       OND.ready = true;
       OND.state = 'ready';
+      try { ondWarmStyles(); } catch (e) {}
       OND.pct = 100;
       OND.loading = null;
       OND.cache.clear();
@@ -2202,7 +2206,20 @@
     }
   }
   function clearAiCache() { AI.cache.clear(); }
-  function clearOndAudioCache() { OND.cache.clear(); }
+  /* 목소리·속도를 바꾸면 예전 설정으로 줄 서 있던 문장들을 모두 버려, 새 목소리가 곧바로 만들어지게 한다 */
+  function ondDropAll() {
+    const q = OND.queue; OND.queue = [];
+    q.forEach((job) => { try { job.reject(new Error('대기 취소')); } catch (e) {} });
+  }
+  function clearOndAudioCache() {
+    ondDropAll();
+    OND.cache.forEach((ent) => { if (ent && ent.url && ent.url !== AP.curUrl) { try { URL.revokeObjectURL(ent.url); } catch (e) {} } });
+    OND.cache.clear();
+  }
+  /* 모든 목소리 스타일을 미리 받아 두어 바꿀 때 내려받기 대기가 없게 한다 */
+  function ondWarmStyles() {
+    ST_STYLE_IDS.forEach((id) => { stDownloadJson(ST_REPO + '/voice_styles/' + id + '.json').catch(() => {}); });
+  }
   function restartIfPlaying() {
     if (R.doc && R.playing && !R.paused) { const at = R.idx; stopPlayback(false); speakAt(at); }
     else warmCurrentVoice();
@@ -2241,6 +2258,7 @@
 
   /* ───────────── 목소리 바로 바꾸기 (읽기 화면) ───────────── */
   function openVoiceSheet() {
+    ondWarmStyles();
     const row = (v, name, sub, on) => '<button class="vs-row' + (on ? ' on' : '') + '" data-v="' + esc(v) + '">' +
       '<span class="vs-name">' + esc(name) + '</span><span class="vs-sub">' + esc(sub) + '</span>' +
       '<span class="vs-ck">' + (on ? '✓' : '') + '</span></button>';
