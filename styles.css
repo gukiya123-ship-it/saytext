@@ -73,6 +73,8 @@ body {
   min-height: 100vh;
 }
 body.player-on { padding-bottom: calc(var(--nav-h) + var(--player-h) + env(safe-area-inset-bottom) + 20px); }
+/* 시트가 열려 있는 동안 뒤 화면이 따라 스크롤되지 않게 한다 */
+body.sheet-open { overflow: hidden; }
 
 button, input, select, textarea { font: inherit; color: inherit; }
 h2, h3 { margin: 0; }
@@ -88,6 +90,7 @@ h3 { font-size: 15px; font-weight: 700; letter-spacing: -.2px; }
   justify-content: space-between;
   gap: 10px;
   padding: calc(env(safe-area-inset-top) + 9px) 16px 9px;
+  background: var(--bg);
   background: color-mix(in srgb, var(--bg) 86%, transparent);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
@@ -496,7 +499,8 @@ html[data-theme="light"] .reader-body .s.cur { color: var(--text); }
 /* ─────────── library ─────────── */
 .lib-top {
   position: sticky;
-  top: calc(env(safe-area-inset-top) + 45px);
+  /* appbar(9+34+9=52px) 바로 아래에 붙는다 */
+  top: calc(env(safe-area-inset-top) + 53px);
   z-index: 20;
   background: var(--bg);
   display: flex; flex-direction: column; gap: 8px;
@@ -603,6 +607,8 @@ input[type="range"]::-webkit-slider-thumb {
 .p-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .p-sub { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--text-mute); margin-top: 3px; white-space: nowrap; overflow: hidden; }
 .p-sub > * { flex: none; }
+/* 상태 글자가 길어도 배속 버튼은 밀려나지 않게 */
+.p-sub .p-engine { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .p-pill {
   border: 0;
   background: var(--bg-elev2);
@@ -658,7 +664,9 @@ input[type="range"]::-webkit-slider-thumb {
   border-radius: 22px 22px 0 0;
   border-top: 1px solid var(--line);
   padding: 8px 16px calc(20px + env(safe-area-inset-bottom));
-  max-height: 84vh; overflow-y: auto;
+  max-height: 84vh; max-height: 84dvh; overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   animation: slideUp .22s cubic-bezier(.2,.9,.3,1);
   box-shadow: 0 -10px 40px rgba(0,0,0,.4);
 }

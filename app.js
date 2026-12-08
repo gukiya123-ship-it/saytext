@@ -144,8 +144,23 @@
   function loadSettings() {
     let raw = null;
     try { raw = JSON.parse(localStorage.getItem(SET_KEY) || 'null'); } catch (e) { raw = null; }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = null;
     const s = Object.assign({}, DEFAULTS, raw || {});
-    s.tts = Object.assign({}, DEFAULT_TTS, (raw && raw.tts) || {});
+    /* 저장값이 깨져 있어도 앱은 열려야 한다 — 타입이 어긋난 값은 기본값으로 되돌린다. */
+    if (['auto', 'dark', 'light'].indexOf(s.theme) < 0) s.theme = 'auto';
+    if (!Array.isArray(s.phrases)) s.phrases = DEFAULTS.phrases.slice();
+    s.phrases = s.phrases.filter((p) => typeof p === 'string' && p.trim()).slice(0, 60);
+    if (!s.voices || typeof s.voices !== 'object' || Array.isArray(s.voices)) s.voices = {};
+    Object.keys(s.voices).forEach((k) => { if (typeof s.voices[k] !== 'string') delete s.voices[k]; });
+    if (typeof s.pitch !== 'number' || !isFinite(s.pitch)) s.pitch = 1;
+    if (typeof s.fontSize !== 'number' || !isFinite(s.fontSize)) s.fontSize = DEFAULTS.fontSize;
+    if (typeof s.rate !== 'number' || !isFinite(s.rate)) s.rate = DEFAULTS.rate;
+    const rawTts = raw && raw.tts && typeof raw.tts === 'object' && !Array.isArray(raw.tts) ? raw.tts : {};
+    s.tts = Object.assign({}, DEFAULT_TTS, rawTts);
+    s.tts.key = typeof s.tts.key === 'string' ? s.tts.key : DEFAULT_TTS.key;
+    s.tts.base = typeof s.tts.base === 'string' && s.tts.base.trim() ? s.tts.base.trim() : DEFAULT_TTS.base;
+    s.tts.model = typeof s.tts.model === 'string' && s.tts.model ? s.tts.model : DEFAULT_TTS.model;
+    s.tts.voice = typeof s.tts.voice === 'string' && s.tts.voice ? s.tts.voice : DEFAULT_TTS.voice;
     s.tts.relays = normalizeRelays(s.tts.relays);
     /* 예전 저장값(ai/device)을 새 엔진 이름으로 옮긴다.
        'ai'는 예전 기본값이었으므로, 크레딧이 새지 않게 기기·Edge(무료)로 옮긴다. */
@@ -174,9 +189,17 @@
   function applyTheme() {
     const dark = S.theme === 'dark' || (S.theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', dark ? '#0f1117' : '#ffffff');
+    const color = dark ? '#0e1014' : '#ffffff';
+    qsa('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', color));
     applyFont();
+  }
+  let schemeMq = null;
+  function watchScheme() {
+    try {
+      if (schemeMq) schemeMq.removeEventListener('change', applyTheme);
+      schemeMq = window.matchMedia('(prefers-color-scheme: dark)');
+      if (schemeMq.addEventListener) schemeMq.addEventListener('change', applyTheme);
+    } catch (e) {}
   }
   function applyFont() {
     document.documentElement.style.setProperty('--font-read', S.fontSize + 'px');
@@ -241,6 +264,31 @@
       tx.objectStore(store).clear();
       tx.oncomplete = () => res(true);
       tx.onerror = () => rej(tx.error);
+    });
+  }
+
+  /* ───────────── 저장 데이터 방어 ───────────── */
+  /* IndexedDB에 남은 예전·손상 레코드가 화면 그리기를 멈추지 않게 모양을 맞춰 준다. */
+  function normParas(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map((p) => (typeof p === 'string'
+      ? { text: p }
+      : { text: String((p && p.text) != null ? p.text : ''), isHeading: !!(p && p.isHeading) }));
+  }
+  function tagsOf(it) {
+    return it && Array.isArray(it.tags) ? it.tags.filter((t) => typeof t === 'string' && t) : [];
+  }
+  function normItem(it) {
+    if (!it || typeof it !== 'object' || !it.id) return null;
+    return Object.assign({}, it, {
+      title: String(it.title || '제목 없음'),
+      type: it.type || 'text',
+      paras: normParas(it.paras),
+      chapters: Array.isArray(it.chapters) ? it.chapters : [],
+      tags: tagsOf(it),
+      pos: Number(it.pos) || 0,
+      createdAt: Number(it.createdAt) || 0,
+      updatedAt: Number(it.updatedAt) || Number(it.createdAt) || 0
     });
   }
 
@@ -519,17 +567,20 @@
   let speakId = 0;
 
   /* 필터를 거친 뒤 실제로 읽을 글 — 건너뛴 조각은 빈칸으로 바꿔 문장이 끊기지 않게 한다. */
-  function readText(text) {
-    const src = String(text == null ? '' : text);
-    if (!S.skipJunk) return src;
-    const parts = filterParts(src);
-    if (!parts.length) return '';
+  function partsToReadText(parts) {
+    if (!parts || !parts.length) return '';
     let out = '';
     parts.forEach((p) => { out += p.skip ? ' ' : p.text; });
+    if (!out.trim()) return '';
     return out
       .replace(/[ \t]{2,}/g, ' ')
       .replace(/\s+([,.;:!?…。！？])/g, '$1')
       .split('\n').map((l) => l.trim()).join('\n').trim();
+  }
+  function readText(text) {
+    const src = String(text == null ? '' : text);
+    if (!S.skipJunk) return src;
+    return partsToReadText(filterParts(src));
   }
 
   function buildSegments(paras) {
@@ -539,7 +590,7 @@
     paras.forEach((p, pi) => {
       const parts = filterParts(p.text);
       R.paraParts[pi] = parts;
-      const txt = readText(p.text);
+      const txt = partsToReadText(parts);
       if (!txt) { R.paraCum[pi + 1] = segs.length; return; }
       readUnits(txt).forEach((s) => segs.push({ pi: pi, text: s, lang: detectLang(s) }));
       R.paraCum[pi + 1] = segs.length;
@@ -551,6 +602,7 @@
     opts = opts || {};
     try { window.speechSynthesis.cancel(); } catch (e) {}
     stopEveryAudio();
+    if (R.doc) saveDocPos(true);
     speakId++;
     stopWordPacing();
     clearVoiceLock();
@@ -561,23 +613,25 @@
     OND.down = false;
     AI.status = '';
     switchView('read');
-    const cleanParas = (doc.paras || []).map((p) => (typeof p === 'string' ? { text: p } : { text: p.text, isHeading: !!p.isHeading }));
+    const cleanParas = normParas(doc.paras);
     R.doc = {
       id: doc.id || 'doc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
       title: doc.title || '제목 없음',
       type: doc.type || 'text',
       source: doc.source || '',
       paras: cleanParas,
-      chapters: doc.chapters || [],
+      chapters: Array.isArray(doc.chapters) ? doc.chapters : [],
       createdAt: doc.createdAt || Date.now(),
       updatedAt: Date.now(),
       fav: !!doc.fav,
-      tags: doc.tags || []
+      tags: tagsOf(doc)
     };
     R.segs = buildSegments(cleanParas);
     R.segEls = new Array(R.segs.length);
     R.renderedParas = 0;
-    R.idx = clamp(opts.pos || doc.pos || 0, 0, Math.max(0, R.segs.length - 1));
+    JUMP.hold = false;
+    invalidateScrollBox();
+    R.idx = R.segs.length ? clamp(opts.pos || doc.pos || 0, 0, R.segs.length - 1) : 0;
     renderReaderBody();
     $('docTitle').textContent = R.doc.title;
     const meta = $('docMeta');
@@ -592,7 +646,9 @@
     showPlayer(true);
     syncQueueWithDoc();
     updateJumpBtn();
-    if (opts.autoplay) speakAt(R.idx);
+    if (!R.segs.length) {
+      toast('읽을 문장이 없어요. 읽기 필터를 끄거나 다른 글을 열어 주세요.', 3600);
+    } else if (opts.autoplay) speakAt(R.idx);
     else warmCurrentVoice();
     saveLastSession();
   }
@@ -620,7 +676,9 @@
     let segPtr = (R.paraCum && R.paraCum[start]) || 0;
     for (let pi = start; pi < end; pi++) {
       const p = R.doc.paras[pi];
-      const txt = readText(p.text);
+      /* buildSegments와 똑같은 문자열을 써야 화면 문장과 재생 문장의 번호가 어긋나지 않는다 */
+      const parts = (R.paraParts && R.paraParts[pi]) || filterParts(p.text);
+      const txt = partsToReadText(parts);
       if (!txt) continue;
       const el = document.createElement('p');
       if (p.isHeading) el.className = 'ch-title';
@@ -680,10 +738,16 @@
   const JUMP = { hold: false, lastAuto: 0 };
   function noteAutoScroll() { JUMP.lastAuto = Date.now(); }
   function currentSegEl() { return R.doc ? (R.segEls[R.idx] || null) : null; }
+  let scrollBoxCache = { at: 0, el: null };
+  function invalidateScrollBox() { scrollBoxCache = { at: 0, el: null }; }
   function bodyScroller() {
+    const now = Date.now();
+    if (now - scrollBoxCache.at < 400) return scrollBoxCache.el;
     const body = $('readerBody');
-    if (body && body.scrollHeight > body.clientHeight + 4 && getComputedStyle(body).overflowY === 'auto') return body;
-    return null;
+    let box = null;
+    if (body && body.scrollHeight > body.clientHeight + 4 && getComputedStyle(body).overflowY === 'auto') box = body;
+    scrollBoxCache = { at: now, el: box };
+    return box;
   }
   function segVisible(el) {
     if (!el) return false;
@@ -735,24 +799,39 @@
     updateJumpBtn();
   }
   function markWordEl(el, charIndex) {
-    return;
+    if (!el) return;
+    const words = qsa('w', el);
+    if (!words.length) return;
+    words.forEach((w) => w.classList.remove('on'));
+    let acc = 0;
+    let hit = words[0];
+    for (let k = 0; k < words.length; k++) {
+      const len = words[k].textContent.length;
+      if (charIndex < acc + len) { hit = words[k]; break; }
+      acc += len + 1;
+      hit = words[k];
+    }
+    if (hit) hit.classList.add('on');
   }
   /* 단어 경계 이벤트가 없는 플랫폼용 추정 하이라이트 */
   let paceTimer = null;
+  let paceToken = null;
   function stopWordPacing() {
     if (paceTimer) { clearInterval(paceTimer); paceTimer = null; }
+    paceToken = null;
   }
-  function startWordPacing(el, my) {
+  function startWordPacing(el, token) {
     stopWordPacing();
     if (!el || !S.wordHL) return;
     const words = qsa('w', el);
     if (words.length < 2) return;
-    const cps = 12 * clamp(S.rate, 0.5, 2.5);
+    const cps = 11 * clamp(S.rate, 0.5, 3);
     let acc = 0;
     const marks = words.map((w) => { acc += w.textContent.length + 1; return (acc / cps) * 1000; });
     const t0 = Date.now();
+    paceToken = token;
     paceTimer = setInterval(() => {
-      if (my !== speakId || R.paused) return;
+      if (paceToken !== token || R.paused || !R.playing) return;
       const passed = Date.now() - t0;
       let k = 0;
       while (k < marks.length - 1 && marks[k] < passed) k++;
@@ -760,21 +839,23 @@
       if (w && !w.classList.contains('on')) {
         qsa('w.on', el).forEach((x) => x.classList.remove('on'));
         w.classList.add('on');
+      } else if (k >= marks.length - 1 && passed > marks[marks.length - 1] + 2000) {
+        stopWordPacing();
       }
-    }, 140);
+    }, 120);
   }
   function scrollToEl(el, force) {
     if (!el) return;
     noteAutoScroll();
-    const body = $('readerBody');
     // 가로보기처럼 본문 상자가 직접 스크롤되면 그 상자를 움직인다
-    if (body && body.scrollHeight > body.clientHeight + 4 && getComputedStyle(body).overflowY === 'auto') {
+    const box = bodyScroller();
+    if (box) {
       const r = el.getBoundingClientRect();
-      const br = body.getBoundingClientRect();
-      const top = body.scrollTop + (r.top - br.top);
-      const target = top - body.clientHeight * 0.32;
-      if (force || Math.abs((r.top - br.top) - body.clientHeight * 0.38) > 60) {
-        body.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+      const br = box.getBoundingClientRect();
+      const top = box.scrollTop + (r.top - br.top);
+      const target = top - box.clientHeight * 0.32;
+      if (force || Math.abs((r.top - br.top) - box.clientHeight * 0.38) > 60) {
+        box.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
       }
       return;
     }
@@ -836,7 +917,7 @@
      속도를 높여도 목소리 톤·음질을 유지하며, 다음 문장을 미리 합성해 문장 끝마다 곧바로 이어 붙인다. */
   const SILENT_WAV_URL = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
   const AP = {
-    el: null, active: false, gen: 0, idx: -1, curUrl: '', unlocked: false, playingIdx: -1
+    el: null, active: false, gen: 0, idx: -1, curUrl: '', unlocked: false, playingIdx: -1, startedIdx: -1, curEnt: null
   };
   let apEntryHook = null;
 
@@ -891,7 +972,9 @@
     AP.active = false;
     AP.idx = -1;
     AP.playingIdx = -1;
+    AP.startedIdx = -1;
     AP.curUrl = '';
+    stopWordPacing();
     if (AP.el) {
       AP.el.onended = null;
       AP.el.onerror = null;
@@ -908,6 +991,7 @@
         artist: 'SayText · 무료 AI',
         album: (R.idx + 1) + ' / ' + R.segs.length + ' 문장'
       });
+      navigator.mediaSession.playbackState = R.playing ? (R.paused ? 'paused' : 'playing') : 'none';
       navigator.mediaSession.setActionHandler('play', () => { if (R.paused) togglePlay(); });
       navigator.mediaSession.setActionHandler('pause', () => { if (R.playing && !R.paused) togglePlay(); });
       navigator.mediaSession.setActionHandler('previoustrack', () => jump(-1));
@@ -942,7 +1026,7 @@
       try { await ent.promise; } catch (e) {}
       if (gen !== AP.gen || !R.playing) return;
       /* 목소리·속도 변경으로 대기열에서 빠진 문장이면 새 설정으로 곧바로 다시 만든다 */
-      if (!ent.url && !ent.failed) { apPlayIndex(i, gen); return; }
+      if (!ent.url && !ent.failed) { apPlayIndex(i, gen).catch(() => {}); return; }
       if (!ent.url) { apFail(i, ent.err); return; }
     }
     if (R.paused) return;
@@ -961,7 +1045,8 @@
     el.webkitPreservesPitch = true;
     el.onended = () => {
       if (gen !== AP.gen || !R.playing || R.paused) return;
-      apPlayIndex(i + 1, gen);
+      stopWordPacing();
+      apPlayIndex(i + 1, gen).catch(() => {});
     };
     el.onerror = () => {
       if (gen !== AP.gen || !R.playing) return;
@@ -972,6 +1057,8 @@
     try {
       await el.play();
       AP.unlocked = true;
+      AP.startedIdx = i;
+      startWordPacing(el, gen + ':' + i);
     } catch (e) {
       if (gen !== AP.gen || !R.playing) return;
       /* 잠깐 대기 후 1회 재시도 */
@@ -980,6 +1067,8 @@
       try {
         await el.play();
         AP.unlocked = true;
+        AP.startedIdx = i;
+        startWordPacing(el, gen + ':' + i);
       } catch (e2) {
         apFail(i, e2);
       }
@@ -994,16 +1083,24 @@
     return true;
   }
   function apPause() {
+    stopWordPacing();
     if (AP.el && !AP.el.paused) { try { AP.el.pause(); } catch (e) {} }
   }
+  /* 일시정지 뒤 재생: 요소가 이미 이 문장을 재생한 상태면 이어서, 아니면(합성 대기 중 멈춘 경우 등)
+     지금 문장을 처음부터 다시 건다. */
   function apResume() {
-    if (AP.el) {
-      AP.el.preservesPitch = true;
-      AP.el.mozPreservesPitch = true;
-      AP.el.webkitPreservesPitch = true;
-      AP.el.playbackRate = apPlayRate(AP.curEnt);
-      const p = AP.el.play();
-      if (p && p.catch) p.catch(() => {});
+    if (!AP.active) { if (R.doc && R.segs.length) speakAt(R.idx); return; }
+    if (!AP.el) return;
+    if (AP.startedIdx !== AP.idx || AP.el.ended) { apPlayIndex(AP.idx, AP.gen).catch(() => {}); return; }
+    AP.el.preservesPitch = true;
+    AP.el.mozPreservesPitch = true;
+    AP.el.webkitPreservesPitch = true;
+    AP.el.playbackRate = apPlayRate(AP.curEnt);
+    const p = AP.el.play();
+    if (p && p.then) {
+      p.then(() => startWordPacing(AP.el, AP.gen + ':' + AP.idx)).catch(() => {});
+    } else {
+      startWordPacing(AP.el, AP.gen + ':' + AP.idx);
     }
   }
   function apRateChange() {
@@ -1116,12 +1213,13 @@
     if (k === 'ond' && !OND.ready) {
       try { await ondPrepare(true); } catch (e) {
         if (my !== speakId) return;
+        setOndStatus('');
         toast('무료 AI 모델을 열지 못했어요. 설정에서 모델을 다시 받아 주세요.', 3800);
         R.playing = false; updatePlayUI();
         return;
       }
       if (my !== speakId) return;
-      if (!OND.ready) { R.playing = false; updatePlayUI(); return; }
+      if (!OND.ready) { setOndStatus(''); R.playing = false; updatePlayUI(); return; }
     }
     const ok = await apPlay(i);
     if (my !== speakId) return;
@@ -1562,12 +1660,14 @@
   }
   function ondAskDownload() {
     return new Promise((resolve) => {
+      const done = (v) => { sheetDismiss = null; closeSheet(); resolve(v); };
       openSheet('<h3>무료 AI 목소리 준비</h3>' +
         '<p class="hint">Supertonic 3 모델을 이 기기에 한 번만 받아 두면, 인터넷이나 크레딧 없이 한국어·영어·일본어 목소리를 만들어요.</p>' +
         '<div class="note">받을 양 <b>약 398MB</b> · Wi-Fi에서 받는 걸 권해요. 받아 둔 모델은 설정에서 지울 수 있어요.</div>' +
-        '<div class="row gap" style="margin-top:14px"><button class="btn primary grow" id="ondGo">받기</button><button class="btn ghost grow" id="ondNo">나중에</button></div>');
-      $('ondGo').addEventListener('click', () => { closeSheet(); resolve(true); });
-      $('ondNo').addEventListener('click', () => { closeSheet(); resolve(false); });
+        '<div class="row gap" style="margin-top:14px"><button class="btn primary grow" id="ondGo">받기</button><button class="btn ghost grow" id="ondNo">나중에</button></div>',
+        () => resolve(false));
+      $('ondGo').addEventListener('click', () => done(true));
+      $('ondNo').addEventListener('click', () => done(false));
     });
   }
   async function ondPrepare(ask) {
@@ -1869,14 +1969,16 @@
       else apPause();
       R.paused = true;
       updatePlayUI();
-      saveDocPos();
+      updateMediaSession();
+      saveDocPos(true);
       return;
     }
     if (R.playing && R.paused) {
+      R.paused = false;
       if (k === 'dev') { try { window.speechSynthesis.resume(); } catch (e) {} }
       else apResume();
-      R.paused = false;
       updatePlayUI();
+      updateMediaSession();
       return;
     }
     speakAt(R.idx);
@@ -1896,7 +1998,7 @@
     R.paused = false;
     R.utt = null;
     updatePlayUI();
-    saveDocPos();
+    saveDocPos(true);
     if (finished) {
       toast('끝까지 읽었어요');
       setTimeout(() => { playNextQueued(); }, 600);
@@ -1911,15 +2013,18 @@
     const wasPlaying = R.playing;
     $('pPlay').textContent = R.playing ? (R.paused ? '▶' : '❚❚') : '▶';
     const title = $('pTitle');
-    title.textContent = R.doc ? R.doc.title : '—';
+    if (title) title.textContent = R.doc ? R.doc.title : '—';
     $('pCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length : '0 / 0';
-    $('pRate').textContent = Number(S.rate).toFixed(2).replace(/0$/, '') + 'x';
+    $('pRate').textContent = rateText(S.rate);
     const pEng = $('pEngine');
     if (pEng) pEng.textContent = OND.status || '무료 AI';
     if ($('lbCount')) $('lbCount').textContent = R.doc ? (R.idx + 1) + ' / ' + R.segs.length + ' 문장' : '0 / 0 문장';
     if ($('lbPlayIco')) {
       $('lbPlayIco').textContent = R.playing ? (R.paused ? '▶' : '❚❚') : '▶';
       $('lbPlayTxt').textContent = R.playing && !R.paused ? '일시정지' : '재생';
+    }
+    if ('mediaSession' in navigator) {
+      try { navigator.mediaSession.playbackState = R.playing ? (R.paused ? 'paused' : 'playing') : 'none'; } catch (e) {}
     }
     if (!R.doc) showPlayer(false);
     renderQueueUI();
@@ -1940,6 +2045,7 @@
     const on = landOn();
     document.body.classList.toggle('land', on);
     document.body.classList.toggle('phys-portrait', window.innerHeight > window.innerWidth);
+    invalidateScrollBox();
     const btn = $('btnOrient');
     if (btn) {
       btn.classList.toggle('on', on);
@@ -2075,13 +2181,22 @@
       try {
         OND.status = '준비…';
         updatePlayUI();
-        if (!OND.ready) await ondPrepare(true);
+        if (!OND.ready) {
+          const ok = await ondPrepare(true).catch(() => false);
+          if (!OND.ready || !ok) {
+            OND.status = '';
+            updatePlayUI();
+            toast('무료 AI 모델을 먼저 받아 주세요');
+            return;
+          }
+        }
         const lang = detectLang(t);
         const res = await ondCall('speak', { text: t, lang: lang, voice: S.ondVoice, steps: Number(S.ondSteps) || 4 });
         const blob = pcmWav(new Float32Array(res.pcm), res.sr || 44100);
         const url = URL.createObjectURL(blob);
         if (OND.phraseAudio) { detachAudio(OND.phraseAudio); try { OND.phraseAudio.pause(); } catch (e) {} }
         const el = new Audio(url);
+        el.preservesPitch = true;
         el.playbackRate = clamp(S.rate, 0.25, 4);
         el.onended = () => { detachAudio(el); try { URL.revokeObjectURL(url); } catch (e) {} };
         OND.phraseAudio = el;
@@ -2129,14 +2244,20 @@
 
   /* ───────────── 속도 / 엔진 전환 ───────────── */
   const RATE_STEPS = [0.5, 0.7, 0.8, 0.9, 1, 1.2, 1.4, 1.5, 1.7, 2, 2.2, 2.5, 3];
-  function rateLabel() { return Number(S.rate).toFixed(2).replace(/0$/, '') + 'x'; }
+  /* 0.75처럼 소수 둘째 자리가 필요한 배속은 그대로 보여 준다 */
+  function rateText(v) {
+    const n = Number(v);
+    const label = Math.round(n * 100) % 10 === 0 ? n.toFixed(1) : n.toFixed(2);
+    return label + 'x';
+  }
+  function rateLabel() { return rateText(S.rate); }
   function renderLandRate() {
     const sel = $('lbRate');
     if (!sel) return;
     const vals = RATE_STEPS.slice();
     if (vals.indexOf(S.rate) < 0) vals.push(S.rate);
     vals.sort((a, b) => a - b);
-    sel.innerHTML = vals.map((v) => '<option value="' + v + '">' + Number(v).toFixed(1) + 'x</option>').join('');
+    sel.innerHTML = vals.map((v) => '<option value="' + v + '">' + rateText(v) + '</option>').join('');
     sel.value = String(S.rate);
   }
   function renderLandVoice() {
@@ -2174,7 +2295,7 @@
     const cur = Number(S.rate);
     const btns = RATE_STEPS.map((v) => {
       const on = Math.abs(v - cur) < 0.01;
-      const lbl = Number(v).toFixed(1) + 'x';
+      const lbl = rateText(v);
       return '<button class="chip' + (on ? ' active' : '') + '" data-rate="' + v + '" style="min-width:68px;justify-content:center">' + lbl + '</button>';
     }).join('');
     openSheet('<h3>읽기 속도</h3><p class="hint">원하는 배속을 바로 골라 주세요.</p>' +
@@ -2247,10 +2368,10 @@
     S.ondVoice = id;
     saveSettings();
     clearOndAudioCache();
+    /* setEngine이 재생 중이면 알아서 새 목소리로 다시 건다 */
     setEngine('ond', true);
     renderLandVoice();
     toast('무료 AI · ' + (ST_STYLE_NAME[id] || id));
-    restartIfPlaying();
   }
   function setOndVoice(id) {
     if (ST_STYLE_IDS.indexOf(id) < 0) return;
@@ -2456,38 +2577,57 @@
 
   /* ───────────── save / last session ───────────── */
   let savePosTimer = null;
-  function saveDocPos() {
+  let savePosPending = null;
+  /* 문장마다 큰 문서 전체를 저장하면 느려진다 — 위치만 모아 두었다가 잠금·정지·화면을 떠날 때 확실히 쓴다. */
+  function saveDocPos(flush) {
     if (!R.doc) return;
     R.doc.pos = R.idx;
-    if (R.doc.id && !String(R.doc.id).startsWith('doc-')) {
+    const id = R.doc.id;
+    if (id && !String(id).startsWith('doc-')) {
+      savePosPending = { id: id, pos: R.idx };
       clearTimeout(savePosTimer);
-      savePosTimer = setTimeout(async () => {
+      const write = async () => {
+        const job = savePosPending;
+        savePosPending = null;
+        if (!job) return;
         try {
-          const it = await idbGet('items', R.doc.id);
-          if (it) { it.pos = R.idx; it.updatedAt = Date.now(); await idbPut('items', it); }
+          const it = await idbGet('items', job.id);
+          if (it && it.pos !== job.pos) {
+            it.pos = job.pos;
+            it.updatedAt = Date.now();
+            await idbPut('items', it);
+          }
         } catch (e) {}
-      }, 900);
+      };
+      if (flush) write();
+      else savePosTimer = setTimeout(write, 4000);
     }
     saveLastSession();
   }
   let lastSessionTimer = null;
+  let lastSessionKey = '';
   function saveLastSession() {
     if (!R.doc) return;
     clearTimeout(lastSessionTimer);
+    const doc = R.doc;
+    const pos = R.idx;
+    const key = doc.id + '|' + pos + '|' + (doc.title || '');
     lastSessionTimer = setTimeout(async () => {
+      if (key === lastSessionKey) return;
+      lastSessionKey = key;
       try {
         await idbPut('meta', {
           k: 'last',
           at: Date.now(),
           doc: {
-            id: R.doc.id, title: R.doc.title, type: R.doc.type, source: R.doc.source,
-            paras: R.doc.paras, chapters: R.doc.chapters,
-            createdAt: R.doc.createdAt, updatedAt: R.doc.updatedAt, fav: R.doc.fav, tags: R.doc.tags || []
+            id: doc.id, title: doc.title, type: doc.type, source: doc.source,
+            paras: doc.paras, chapters: doc.chapters,
+            createdAt: doc.createdAt, updatedAt: doc.updatedAt, fav: doc.fav, tags: tagsOf(doc)
           },
-          pos: R.idx
+          pos: pos
         });
       } catch (e) {}
-    }, 1200);
+    }, 3000);
   }
   async function saveDocToLibrary(doc) {
     let prev = null;
@@ -2542,7 +2682,7 @@
 
   function libTagList(items) {
     const out = [];
-    items.forEach((it) => (it.tags || []).forEach((t) => { if (out.indexOf(t) < 0) out.push(t); }));
+    items.forEach((it) => tagsOf(it).forEach((t) => { if (out.indexOf(t) < 0) out.push(t); }));
     return out;
   }
   function renderLibFilterChips() {
@@ -2571,13 +2711,13 @@
   }
   async function refreshLibrary() {
     const list = $('libList');
-    try { libCache = await idbAll('items'); } catch (e) { libCache = []; }
+    try { libCache = (await idbAll('items')).map(normItem).filter(Boolean); } catch (e) { libCache = []; }
     const q = (($('libSearch') && $('libSearch').value) || '').trim().toLowerCase();
     LIB.q = q;
     let items = libCache.filter((it) => {
       if (LIB.fav && !it.fav) return false;
       if (LIB.type !== 'all' && it.type !== LIB.type) return false;
-      if (LIB.tag && (it.tags || []).indexOf(LIB.tag) < 0) return false;
+      if (LIB.tag && tagsOf(it).indexOf(LIB.tag) < 0) return false;
       if (!q) return true;
       if ((it.title || '').toLowerCase().indexOf(q) >= 0) return true;
       const text = (it.paras || []).map((p) => p.text).join(' ').toLowerCase();
@@ -2592,7 +2732,7 @@
       div.className = 'lib-item';
       const total = (it.paras || []).length;
       const pct = total ? Math.min(100, Math.round(((it.pos || 0) / Math.max(1, total)) * 100)) : 0;
-      const tags = it.tags || [];
+      const tags = tagsOf(it);
       div.innerHTML =
         '<span class="li-icon">' + iconFor(it.type) + '</span>' +
         '<div class="li-body"><div class="li-title">' + esc(it.title) + '</div>' +
@@ -2618,7 +2758,7 @@
 
   function openLibItemSheet(it) {
     const inQ = Q.ids.indexOf(it.id) >= 0;
-    const tags = it.tags || [];
+    const tags = tagsOf(it);
     openSheet('<h3>' + esc(it.title) + '</h3>' +
       '<p class="hint">' + esc(typeName(it.type)) + ' · ' + fmtDate(it.updatedAt) + (tags.length ? ' · ' + tags.map((t) => '#' + esc(t)).join(' ') : '') + '</p>' +
       '<div class="sheet-list">' +
@@ -2663,7 +2803,7 @@
   function openTagSheet(it) {
     const all = libTagList(libCache);
     openSheet('<h3>태그</h3><p class="hint">쉼표로 구분해 여러 개 넣을 수 있어요. 예) 논문, 시험, 3장</p>' +
-      '<input id="tagInput" class="text-input single" style="margin-top:10px" value="' + esc((it.tags || []).join(', ')) + '" placeholder="태그">' +
+      '<input id="tagInput" class="text-input single" style="margin-top:10px" value="' + esc(tagsOf(it).join(', ')) + '" placeholder="태그">' +
       (all.length ? '<div class="chip-row" style="margin-top:10px">' + all.map((t) => '<button class="chip" data-add="' + esc(t) + '">#' + esc(t) + '</button>').join('') + '</div>' : '') +
       '<div class="row gap" style="margin-top:12px"><button class="btn primary grow" id="tagOk">저장</button><button class="btn ghost grow" id="tagNo">취소</button></div>');
     $('tagInput').focus();
@@ -2746,8 +2886,10 @@
     chs.forEach((c, i) => { if (c.para <= pi) cur = i; });
     const t = clamp(cur + delta, 0, chs.length - 1);
     const para = chs[t].para;
-    const si = R.segs.findIndex((s) => s.pi === para);
+    const si0 = R.segs.findIndex((s) => s.pi === para);
+    const si = si0 >= 0 ? si0 : R.segs.findIndex((s) => s.pi >= para);
     if (si >= 0) speakAt(si);
+    else toast('이동할 문장을 찾지 못했어요');
     updateChapterNav();
   }
 
@@ -3009,11 +3151,25 @@
   }
 
   /* ───────────── sheet ───────────── */
-  function openSheet(html) {
+  /* 시트를 배경 탭·Esc로 닫아도 시트를 기다리던 코드가 멈추지 않게 알려 준다. */
+  let sheetDismiss = null;
+  function openSheet(html, onDismiss) {
+    if (sheetDismiss) { const prev = sheetDismiss; sheetDismiss = null; try { prev(); } catch (e) {} }
+    sheetDismiss = onDismiss || null;
     $('sheetBody').innerHTML = html;
     $('sheetWrap').hidden = false;
+    document.body.classList.add('sheet-open');
+    const sh = $('sheet');
+    if (sh) sh.scrollTop = 0;
   }
-  function closeSheet() { $('sheetWrap').hidden = true; $('sheetBody').innerHTML = ''; }
+  function closeSheet() {
+    const dismiss = sheetDismiss;
+    sheetDismiss = null;
+    $('sheetWrap').hidden = true;
+    $('sheetBody').innerHTML = '';
+    document.body.classList.remove('sheet-open');
+    if (dismiss) { try { dismiss(); } catch (e) {} }
+  }
 
   /* ───────────── 문서 가져오기 ───────────── */
   function loadScript(src) {
@@ -3132,45 +3288,50 @@
     const pdfjs = await loadPdfJs();
     const buf = await file.arrayBuffer();
     const pdf = await pdfjs.getDocument({ data: buf }).promise;
-    const paras = [];
-    const chapters = [];
-    let scanned = 0;
-    for (let p = 1; p <= pdf.numPages; p++) {
-      progressUI('doc', true, 'PDF ' + p + ' / ' + pdf.numPages + '쪽 읽는 중…', Math.round((p / pdf.numPages) * 100));
-      const page = await pdf.getPage(p);
-      const tc = await page.getTextContent();
-      let text = '';
-      let lastY = null;
-      tc.items.forEach((it) => {
-        if (typeof it.str !== 'string') return;
-        const y = it.transform ? Math.round(it.transform[5]) : null;
-        if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) text += '\n';
-        text += it.str;
-        if (it.hasEOL) text += '\n';
-        lastY = y;
-      });
-      if (text.replace(/\s/g, '').length < 30) {
-        progressUI('doc', true, 'PDF ' + p + '쪽은 글자가 없어 사진 인식(OCR) 중…', Math.round((p / pdf.numPages) * 100));
-        try {
-          text = await ocrPdfPage(page);
-          scanned++;
-        } catch (e) { text = ''; }
+    try {
+      const paras = [];
+      const chapters = [];
+      let scanned = 0;
+      for (let p = 1; p <= pdf.numPages; p++) {
+        progressUI('doc', true, 'PDF ' + p + ' / ' + pdf.numPages + '쪽 읽는 중…', Math.round((p / pdf.numPages) * 100));
+        const page = await pdf.getPage(p);
+        const tc = await page.getTextContent();
+        let text = '';
+        let lastY = null;
+        tc.items.forEach((it) => {
+          if (typeof it.str !== 'string') return;
+          const y = it.transform ? Math.round(it.transform[5]) : null;
+          if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) text += '\n';
+          text += it.str;
+          if (it.hasEOL) text += '\n';
+          lastY = y;
+        });
+        if (text.replace(/\s/g, '').length < 30) {
+          progressUI('doc', true, 'PDF ' + p + '쪽은 글자가 없어 사진 인식(OCR) 중…', Math.round((p / pdf.numPages) * 100));
+          try {
+            text = await ocrPdfPage(page);
+            scanned++;
+          } catch (e) { text = ''; }
+        }
+        chapters.push({ title: p + '쪽', para: paras.length });
+        textToParas(text).forEach((t) => paras.push(t));
       }
-      chapters.push({ title: p + '쪽', para: paras.length });
-      textToParas(text).forEach((t) => paras.push(t));
+      progressUI('doc', false);
+      if (!paras.length) { toast('PDF에서 글자를 찾지 못했어요'); return; }
+      if (scanned) {
+        $('docScanNote').hidden = false;
+        $('docScanNote').textContent = scanned + '쪽은 글자가 없는 사진이라 OCR로 읽었어요. 오타가 있을 수 있어요.';
+      } else {
+        $('docScanNote').hidden = true;
+      }
+      const pdfName = (file && file.name) || 'PDF 문서';
+      const pdfDoc = await finishImport({ title: pdfName.replace(/\.pdf$/i, ''), type: 'doc', source: pdfName, paras: paras, chapters: chapters });
+      if (!importBatch) toast(pdf.numPages + '쪽 · ' + nf(paras.length) + '문단 준비됐어요');
+      return pdfDoc;
+    } finally {
+      /* 큰 PDF를 여러 개 열어도 메모리가 쌓이지 않게 문서를 정리한다 */
+      try { await pdf.destroy(); } catch (e) {}
     }
-    progressUI('doc', false);
-    if (!paras.length) { toast('PDF에서 글자를 찾지 못했어요'); return; }
-    if (scanned) {
-      $('docScanNote').hidden = false;
-      $('docScanNote').textContent = scanned + '쪽은 글자가 없는 사진이라 OCR로 읽었어요. 오타가 있을 수 있어요.';
-    } else {
-      $('docScanNote').hidden = true;
-    }
-    const pdfName = (file && file.name) || 'PDF 문서';
-    const pdfDoc = await finishImport({ title: pdfName.replace(/\.pdf$/i, ''), type: 'doc', source: pdfName, paras: paras, chapters: chapters });
-    if (!importBatch) toast(pdf.numPages + '쪽 · ' + nf(paras.length) + '문단 준비됐어요');
-    return pdfDoc;
   }
 
   async function ocrPdfPage(page) {
@@ -3202,11 +3363,23 @@
   }
 
   async function importPlain(file) {
-    let text = await file.text();
+    let text = '';
+    try { text = decodeTextBuffer(await file.arrayBuffer()); }
+    catch (e) { text = await file.text(); }
+    text = String(text || '').replace(/^\uFEFF/, '');
     if (/\.(md|markdown)$/i.test(file.name || '')) text = stripMd(text);
     const paras = textToParas(text);
     if (!paras.length) { toast('빈 파일이에요'); return; }
     return await finishImport({ title: (file.name || '메모').replace(/\.[^.]+$/, ''), type: 'doc', source: file.name, paras: paras });
+  }
+  /* UTF-8이 아닌 예전 한국어 TXT(EUC-KR/CP949)도 깨지지 않게 읽는다. */
+  function decodeTextBuffer(buf) {
+    const bytes = new Uint8Array(buf);
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (e) {
+      try { return new TextDecoder('euc-kr').decode(bytes); } catch (e2) { return new TextDecoder('utf-8').decode(bytes); }
+    }
   }
   function stripMd(t) {
     let x = String(t || '');
@@ -3231,7 +3404,9 @@
     const rootPath = container.querySelector('rootfile') && container.querySelector('rootfile').getAttribute('full-path');
     if (!rootPath) throw new Error('OPF 경로를 찾지 못했어요');
     const rootDir = rootPath.indexOf('/') >= 0 ? rootPath.slice(0, rootPath.lastIndexOf('/') + 1) : '';
-    const opf = new DOMParser().parseFromString(await zip.file(rootPath).async('text'), 'text/xml');
+    const opfFile = zip.file(rootPath);
+    if (!opfFile) throw new Error('EPUB 본문 목록(OPF)을 찾지 못했어요');
+    const opf = new DOMParser().parseFromString(await opfFile.async('text'), 'text/xml');
     const manifest = {};
     qsa('manifest > item', opf).forEach((it) => { manifest[it.getAttribute('id')] = it.getAttribute('href'); });
     const spine = qsa('spine > itemref', opf).map((ir) => manifest[ir.getAttribute('idref')]).filter(Boolean);
@@ -3241,8 +3416,9 @@
     for (const href of spine) {
       n++;
       progressUI('doc', true, 'EPUB 장 ' + n + ' / ' + spine.length + ' 읽는 중…', Math.round((n / spine.length) * 100));
-      const clean = href.split('#')[0];
-      const path = rootDir + decodeURIComponent(clean);
+      const clean = String(href || '').split('#')[0];
+      let path = rootDir + clean;
+      try { path = rootDir + decodeURIComponent(clean); } catch (e) {}
       const f = zip.file(path) || zip.file(clean);
       if (!f) continue;
       const html = await f.async('text');
@@ -3561,18 +3737,24 @@
   function applySkipChange() {
     saveSettings();
     if (!R.doc) return;
-    const at = R.idx;
+    const atPi = R.segs[R.idx] ? R.segs[R.idx].pi : 0;
     R.segs = buildSegments(R.doc.paras);
     R.segEls = new Array(R.segs.length);
     R.renderedParas = 0;
-    R.idx = clamp(at, 0, Math.max(0, R.segs.length - 1));
+    let at = R.segs.findIndex((s) => s.pi === atPi);
+    if (at < 0) at = R.segs.findIndex((s) => s.pi >= atPi);
+    if (at < 0) at = 0;
+    R.idx = R.segs.length ? clamp(at, 0, R.segs.length - 1) : 0;
     renderReaderBody();
+    const jb = $('jumpNow');
+    if (jb) jb.hidden = true;
     const meta = $('docMeta');
     if (meta) meta.textContent = docMetaLine();
     updateChapterNav();
     updatePlayUI();
     updateReadProgress();
     JUMP.hold = false;
+    invalidateScrollBox();
     if (R.playing && !R.paused) { stopPlayback(false); speakAt(R.idx); }
     else warmCurrentVoice();
   }
@@ -3669,6 +3851,7 @@
   /* ───────────── init wiring ───────────── */
   function init() {
     applyTheme();
+    watchScheme();
     refreshVoices();
     if ('speechSynthesis' in window) {
       window.speechSynthesis.onvoiceschanged = refreshVoices;
@@ -3866,7 +4049,13 @@
     });
 
     // library
-    if ($('libSearch')) $('libSearch').addEventListener('input', refreshLibrary);
+    if ($('libSearch')) {
+      let searchTimer = null;
+      $('libSearch').addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(refreshLibrary, 180);
+      });
+    }
     if ($('libSort')) $('libSort').addEventListener('change', (e) => { LIB.sort = e.target.value; refreshLibrary(); });
     qsa('#libChips .chip').forEach((c) => c.addEventListener('click', () => {
       const f = c.dataset.f;
@@ -3889,14 +4078,24 @@
       showRateBadge(rateLabel());
     });
     $('rateRange').value = S.rate;
-    $('rateVal').textContent = Number(S.rate).toFixed(2).replace(/0$/, '') + 'x';
+    $('rateVal').textContent = rateLabel();
     $('setFocus').checked = !!S.focus;
     $('setAutoScroll').checked = !!S.autoScroll;
     $('setWordHL').checked = !!S.wordHL;
     $('fontRange').value = S.fontSize;
     if ($('setFocus')) $('setFocus').addEventListener('change', (e) => { toggleFocus(e.target.checked); });
     if ($('setAutoScroll')) $('setAutoScroll').addEventListener('change', (e) => { S.autoScroll = e.target.checked; saveSettings(); });
-    if ($('setWordHL')) $('setWordHL').addEventListener('change', (e) => { S.wordHL = e.target.checked; saveSettings(); });
+    if ($('setWordHL')) $('setWordHL').addEventListener('change', (e) => {
+      S.wordHL = e.target.checked;
+      saveSettings();
+      if (!S.wordHL) {
+        stopWordPacing();
+        qsa('#readerBody .s.cur w.on').forEach((w) => w.classList.remove('on'));
+      } else {
+        const el = currentSegEl();
+        if (el) startWordPacing(el, AP.gen + ':' + R.idx);
+      }
+    });
     if ($('fontRange')) {
       $('fontRange').addEventListener('input', (e) => { S.fontSize = Number(e.target.value); applyFont(); });
       $('fontRange').addEventListener('change', saveSettings);
@@ -4063,7 +4262,11 @@
 
     // key handling
     document.addEventListener('keydown', (e) => {
-      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+      if (e.key === 'Escape' && !$('sheetWrap').hidden) { closeSheet(); return; }
+      const tag = e.target && e.target.tagName;
+      if (tag && /INPUT|TEXTAREA|SELECT|BUTTON|A|SUMMARY/.test(tag)) return;
+      if (e.target && e.target.isContentEditable) return;
+      if (!$('sheetWrap').hidden) return;
       if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
       else if (e.code === 'ArrowRight') jump(1);
       else if (e.code === 'ArrowLeft') jump(-1);
@@ -4136,53 +4339,20 @@
     });
     window.__saytextPipeProbe = () => ({
       active: AP.active,
-      state: AP.el ? (AP.el.paused ? 'paused' : 'playing') : 'none',
+      gen: AP.gen,
+      state: AP.el ? (AP.el.ended ? 'ended' : (AP.el.paused ? 'paused' : 'playing')) : 'none',
       idx: AP.idx,
       playingIdx: AP.playingIdx,
+      startedIdx: AP.startedIdx,
+      time: AP.el ? Math.round((AP.el.currentTime || 0) * 10) / 10 : 0,
+      dur: AP.el && isFinite(AP.el.duration) ? Math.round(AP.el.duration * 10) / 10 : 0,
       rate: AP.el ? AP.el.playbackRate : S.rate,
-      preservesPitch: AP.el ? AP.el.preservesPitch : true
+      preservesPitch: AP.el ? AP.el.preservesPitch : true,
+      wordHL: !!S.wordHL,
+      marked: qsa('#readerBody .s.cur w.on').length
     });
-    /* 예약 재생 점검 — 합성 대신 신음(Sine)으로 문장을 만들어 문장 사이 공백(ms)을 재 본다. */
-    window.__saytextPipeTest = async (n, genMs, sec) => {
-      n = n || 5; genMs = genMs || 400; sec = sec || 0.3;
-      const ctx = apCtx();
-      if (!ctx) return { error: '오디오를 쓸 수 없어요' };
-      const saved = { segs: R.segs, doc: R.doc, idx: R.idx, playing: R.playing, paused: R.paused, engine: S.engine };
-      try { await ctx.resume(); } catch (e) {}
-      const fake = [];
-      for (let i = 0; i < n; i++) fake.push({ pi: 0, text: '[시험] ' + (i + 1), lang: 'ko' });
-      R.doc = { id: 'doc-test', title: '시험', type: 'text', paras: [{ text: '시험' }], chapters: [] };
-      R.segs = fake;
-      S.engine = 'srv';
-      apEntryHook = (i) => {
-        const ent = { i: i, buf: null, promise: null, failed: false };
-        ent.promise = new Promise((res) => setTimeout(() => {
-          const len = Math.max(1, Math.round(sec * 44100));
-          const b = ctx.createBuffer(1, len, 44100);
-          const d = b.getChannelData(0);
-          for (let k = 0; k < len; k++) d[k] = Math.sin((2 * Math.PI * 330 * k) / 44100) * 0.15;
-          ent.buf = b;
-          res(ent);
-        }, genMs));
-        return ent;
-      };
-      R.playing = true; R.paused = false;
-      const ok = await apPlay(0);
-      let best = { timeline: [], gapsMs: [], playingIdx: -1 };
-      for (let k = 0; k < 80; k++) {
-        await new Promise((r) => setTimeout(r, 100));
-        const p = window.__saytextPipeProbe();
-        if (p.timeline.length > best.timeline.length) {
-          best = { timeline: p.timeline, gapsMs: p.gapsMs, playingIdx: p.playingIdx };
-        }
-        if (!AP.active) break;
-      }
-      apStop();
-      apEntryHook = null;
-      R.segs = saved.segs; R.doc = saved.doc; R.idx = saved.idx;
-      R.playing = saved.playing; R.paused = saved.paused; S.engine = saved.engine;
-      return { started: ok, scheduled: best.timeline.length, gapsMs: best.gapsMs, timeline: best.timeline, playing: best.playingIdx };
-    };
+    window.__saytextPlayAt = (i) => { speakAt(clamp(Number(i) || 0, 0, Math.max(0, R.segs.length - 1))); return R.idx; };
+    window.__saytextStop = () => { stopPlayback(false); return true; };
     window.__saytextLib = async () => {
       try { return (await idbAll('items')).map((i) => ({ id: i.id, title: i.title, type: i.type, paras: (i.paras || []).length })); }
       catch (e) { return []; }
@@ -4208,10 +4378,14 @@
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
         let refreshing = false;
+        /* 처음 설치할 때는 controllerchange가 바로 일어난다 — 그때 새로고침하면
+           방금 연 화면이 스스로 다시 열린다. 기존 워커를 새 버전으로 갈아끼울 때만 새로고침한다. */
+        const hadController = !!navigator.serviceWorker.controller;
         navigator.serviceWorker.addEventListener('controllerchange', () => {
-          if (refreshing || sessionStorage.getItem('saytext.sw.reloaded') === '36') return;
+          if (!hadController) return;
+          if (refreshing || sessionStorage.getItem('saytext.sw.reloaded') === '44') return;
           refreshing = true;
-          sessionStorage.setItem('saytext.sw.reloaded', '36');
+          sessionStorage.setItem('saytext.sw.reloaded', '44');
           location.reload();
         });
         navigator.serviceWorker.register('./sw.js').then((reg) => {
@@ -4222,9 +4396,9 @@
 
     // global engine
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden && R.playing) saveDocPos();
+      if (document.hidden && R.playing) saveDocPos(true);
     });
-    window.addEventListener('beforeunload', () => { if (R.playing) saveDocPos(); });
+    window.addEventListener('beforeunload', () => { if (R.playing) saveDocPos(true); });
     updateCount();
     console.log('[SayText] ready');
   }
@@ -4232,17 +4406,24 @@
   async function restoreLastSession() {
     try {
       const last = await idbGet('meta', 'last');
-      if (!last || !last.doc || Date.now() - (last.at || 0) > 14 * 86400000) return;
+      if (!last || !last.doc || typeof last.doc !== 'object') return;
+      if (Date.now() - (Number(last.at) || 0) > 14 * 86400000) return;
+      const doc = Object.assign({}, last.doc, { paras: normParas(last.doc.paras) });
+      if (!doc.paras.length) return;
+      const pos = clamp(Number(last.pos) || 0, 0, Math.max(0, doc.paras.length - 1));
       const box = document.createElement('div');
-      box.className = 'card';
+      box.className = 'card resume-card';
       box.innerHTML = '<div class="card-head"><h3>이어서 읽기</h3><button class="mini-btn" id="resumeX">✕</button></div>' +
-        '<button class="mini-row" id="resumeGo"><span class="mr-type">' + iconFor(last.doc.type) + '</span><span class="mr-body">' +
-        '<span class="mr-title">' + esc(last.doc.title || '') + '</span><span class="mr-sub">' + (last.pos + 1) + '번째 문장부터 · ' + fmtDate(last.at) + '</span></span></button>';
+        '<button class="mini-row" id="resumeGo"><span class="mr-type">' + iconFor(doc.type) + '</span><span class="mr-body">' +
+        '<span class="mr-title">' + esc(doc.title || '') + '</span><span class="mr-sub">' + (pos + 1) + '번째 문장부터 · ' + fmtDate(last.at) + '</span></span></button>';
       const composer = $('composer');
+      if (!composer) return;
+      const old = composer.querySelector('.resume-card');
+      if (old) old.remove();
       composer.insertBefore(box, composer.firstChild);
       box.querySelector('#resumeX').addEventListener('click', () => box.remove());
       box.querySelector('#resumeGo').addEventListener('click', () => {
-        openDoc(last.doc, { pos: last.pos || 0, autoplay: true });
+        openDoc(doc, { pos: pos, autoplay: true });
         box.remove();
       });
     } catch (e) {}
@@ -4253,7 +4434,7 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.3.4 (v36)</dd>' +
+      '<dt>버전</dt><dd>1.4.0 (v44)</dd>' +
       '<dt>읽기 목소리</dt><dd>무료 AI (기기 안)</dd>' +
       '<dt>모델</dt><dd>' + (OND.ready ? '준비됨' : (OND.state === 'cached' ? '받아 둠' : '받지 않음')) + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
