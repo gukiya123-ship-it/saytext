@@ -1,5 +1,5 @@
 /* SayText service worker — 앱 껍데기만 캐시. 외부 CDN/API는 건드리지 않음. */
-const VERSION = '44';
+const VERSION = '45';
 const CACHE = 'saytext-shell-v' + VERSION;
 const PREFIX = 'saytext-shell-';
 const SHELL = [

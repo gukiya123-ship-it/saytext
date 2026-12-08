@@ -1001,7 +1001,12 @@
   function apFail(i, err) {
     const label = engineKind() === 'ond' ? '무료 AI' : '서버 AI';
     const detail = err && err.message ? ' (' + err.message + ')' : '';
+    const needModel = engineKind() === 'ond' && !OND.ready;
     stopPlayback(false);
+    if (needModel) {
+      toast('무료 AI 모델을 받아야 다음 문장을 만들 수 있어요. 재생을 다시 누르면 안내해 드려요.', 4400);
+      return;
+    }
     toast(label + ' 음성을 만들지 못해 멈췄어요. 잠시 뒤 다시 재생해 주세요.' + detail, 4400);
   }
   async function apPlayIndex(i, gen) {
@@ -1058,7 +1063,7 @@
       await el.play();
       AP.unlocked = true;
       AP.startedIdx = i;
-      startWordPacing(el, gen + ':' + i);
+      startWordPacing(R.segEls[i], gen + ':' + i);
     } catch (e) {
       if (gen !== AP.gen || !R.playing) return;
       /* 잠깐 대기 후 1회 재시도 */
@@ -1068,7 +1073,7 @@
         await el.play();
         AP.unlocked = true;
         AP.startedIdx = i;
-        startWordPacing(el, gen + ':' + i);
+        startWordPacing(R.segEls[i], gen + ':' + i);
       } catch (e2) {
         apFail(i, e2);
       }
@@ -1084,6 +1089,8 @@
   }
   function apPause() {
     stopWordPacing();
+    const cur = qs('#readerBody .s.cur');
+    if (cur) qsa('w.on', cur).forEach((w) => w.classList.remove('on'));
     if (AP.el && !AP.el.paused) { try { AP.el.pause(); } catch (e) {} }
   }
   /* 일시정지 뒤 재생: 요소가 이미 이 문장을 재생한 상태면 이어서, 아니면(합성 대기 중 멈춘 경우 등)
@@ -1098,9 +1105,9 @@
     AP.el.playbackRate = apPlayRate(AP.curEnt);
     const p = AP.el.play();
     if (p && p.then) {
-      p.then(() => startWordPacing(AP.el, AP.gen + ':' + AP.idx)).catch(() => {});
+      p.then(() => startWordPacing(R.segEls[AP.idx], AP.gen + ':' + AP.idx)).catch(() => {});
     } else {
-      startWordPacing(AP.el, AP.gen + ':' + AP.idx);
+      startWordPacing(R.segEls[AP.idx], AP.gen + ':' + AP.idx);
     }
   }
   function apRateChange() {
@@ -1211,16 +1218,21 @@
     else setAiStatus('준비…');
     updatePlayUI();
     if (k === 'ond' && !OND.ready) {
-      try { await ondPrepare(true); } catch (e) {
+      /* 이미 만든 문장 음성이 있으면 모델을 묻지 않고 바로 재생한다 (오프라인 재청취) */
+      const cached = await hasCachedAudio(i);
+      if (!cached) {
+        try { await ondPrepare(true); } catch (e) {
+          if (my !== speakId) return;
+          setOndStatus('');
+          toast('무료 AI 모델을 열지 못했어요. 설정에서 모델을 다시 받아 주세요.', 3800);
+          R.playing = false; updatePlayUI();
+          return;
+        }
         if (my !== speakId) return;
-        setOndStatus('');
-        toast('무료 AI 모델을 열지 못했어요. 설정에서 모델을 다시 받아 주세요.', 3800);
-        R.playing = false; updatePlayUI();
-        return;
+        if (!OND.ready) { setOndStatus(''); R.playing = false; updatePlayUI(); return; }
       }
-      if (my !== speakId) return;
-      if (!OND.ready) { setOndStatus(''); R.playing = false; updatePlayUI(); return; }
     }
+    if (my !== speakId) return;
     const ok = await apPlay(i);
     if (my !== speakId) return;
     if (!ok) {
@@ -1762,6 +1774,18 @@
       const r = await c.match(url);
       return r ? await r.arrayBuffer() : null;
     } catch (e) { return null; }
+  }
+  /* 이미 들어 둔 문장 음성이 있으면 모델을 받기 전에도 바로 들을 수 있다. */
+  async function hasCachedAudio(i) {
+    if (S.offlineCache === false) return false;
+    const seg = R.segs[i];
+    if (!seg) return false;
+    const key = audioKey(seg);
+    if (!key) return false;
+    try {
+      const hit = await audioCacheGet(key);
+      return !!(hit && hit.byteLength > 44);
+    } catch (e) { return false; }
   }
   async function audioCachePut(url, blob) {
     const c = await audioCacheOpen();
@@ -4383,9 +4407,9 @@
         const hadController = !!navigator.serviceWorker.controller;
         navigator.serviceWorker.addEventListener('controllerchange', () => {
           if (!hadController) return;
-          if (refreshing || sessionStorage.getItem('saytext.sw.reloaded') === '44') return;
+          if (refreshing || sessionStorage.getItem('saytext.sw.reloaded') === '45') return;
           refreshing = true;
-          sessionStorage.setItem('saytext.sw.reloaded', '44');
+          sessionStorage.setItem('saytext.sw.reloaded', '45');
           location.reload();
         });
         navigator.serviceWorker.register('./sw.js').then((reg) => {
@@ -4434,7 +4458,7 @@
     if (!kv) return;
     const hasSynth = 'speechSynthesis' in window;
     kv.innerHTML =
-      '<dt>버전</dt><dd>1.4.0 (v44)</dd>' +
+      '<dt>버전</dt><dd>1.4.1 (v45)</dd>' +
       '<dt>읽기 목소리</dt><dd>무료 AI (기기 안)</dd>' +
       '<dt>모델</dt><dd>' + (OND.ready ? '준비됨' : (OND.state === 'cached' ? '받아 둠' : '받지 않음')) + '</dd>' +
       '<dt>음성 인식</dt><dd>' + (SR ? '지원' : '미지원') + '</dd>' +
